@@ -3047,7 +3047,7 @@ import Vision
 
 // Monterey can expose only the three standard window buttons for WeChat 4.2.
 // Never infer a recipient for a write operation from recognized text.
-func montereyRead(_ client: NSRunningApplication) {
+func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) {
     guard ["status", "list", "read"].contains(command) else {
         cliError("WeChat controls unavailable. Monterey OCR supports only status, list and read.")
     }
@@ -3082,6 +3082,48 @@ func montereyRead(_ client: NSRunningApplication) {
         return Line(text:text,x:Double(obs.boundingBox.minX)*width,y:(1-Double(obs.boundingBox.midY))*height)
     }.sorted { $0.y < $1.y }
     let titles = lines.filter { $0.y < 52 && $0.x > 230 && $0.x < width-165 }
+    // The bridge explicitly requests File Transfer. Never click a preview,
+    // another chat, or a second time if verification after the click fails.
+    let helper = "文件传输助手"
+    if command == "read", readName == helper, maySelectHelper,
+       !titles.contains(where: { $0.text == helper }) {
+        let hits = lines.filter { line in
+            guard line.text == helper, (90...150).contains(line.x),
+                  line.y > 55, line.y < height-12 else { return false }
+            // WeChat 4.2 default layout: title at 75pt, then every 65pt.
+            let offset = (line.y-75).remainder(dividingBy: 65)
+            return abs(offset) < 8
+        }
+        guard hits.count == 1, let hit = hits.first,
+              let left = bounds["X"], let top = bounds["Y"] else {
+            cliError("请让文件传输助手在微信侧栏可见，或手动打开该会话。")
+        }
+        let point = CGPoint(x:left+hit.x+20, y:top+hit.y)
+        client.activate(options:[.activateIgnoringOtherApps])
+        usleep(500000)
+        let fresh = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+        let front = fresh.first { item in
+            guard item["kCGWindowLayer"] as? Int == 0,
+                  let rect = item["kCGWindowBounds"] as? [String:Double],
+                  let x = rect["X"], let y = rect["Y"],
+                  let w = rect["Width"], let h = rect["Height"] else { return false }
+            return CGRect(x:x,y:y,width:w,height:h).contains(point)
+        }
+        guard client.isActive, front?["kCGWindowNumber"] as? UInt32 == id,
+              front?["kCGWindowBounds"] as? [String:Double] == bounds else {
+            cliError("微信主窗口已移动或被遮挡，请重试。")
+        }
+        for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            guard let event = CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:.left) else {
+                cliError("Cannot select File Transfer.")
+            }
+            event.setIntegerValueField(.mouseEventClickState,value:1)
+            event.post(tap:.cghidEventTap)
+            usleep(60000)
+        }
+        usleep(600000)
+        return montereyRead(client, maySelectHelper:false)
+    }
     guard titles.count == 1, let header = titles.first else { cliError("Cannot verify chat header. Select a chat and retry.") }
     let title = header.text
     let metadata: [String:Any] = ["source":"ocr","scope":"currentChat","unreadKnown":false]
@@ -3095,7 +3137,7 @@ func montereyRead(_ client: NSRunningApplication) {
         chat["name"] = title
         if jsonMode { outputJSON([chat]) } else { print(title) }
     default:
-        guard readName.isEmpty || readName == title else { cliError("Open the exact requested chat first. OCR will not switch chats.") }
+        guard readName.isEmpty || readName == title else { cliError("当前微信标题与请求会话不一致，已停止读取。请手动打开目标会话。") }
         // Keep the sidebar, centered timestamps and draft input out of the result.
         let visible = lines.filter { line in
             guard line.x >= header.x-12, line.y > 65, line.y < height-150 else { return false }
