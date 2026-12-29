@@ -3043,6 +3043,70 @@ if command == "forward" && (forwardSource.isEmpty || forwardTarget == "" || forw
 guard let app = findWeChat() else { cliError("WeChat is not running") }
 if command == "hide" { cmdHide(); exit(0) }
 if command == "show" { cmdShow(); exit(0) }
+import Vision
+
+// Monterey can expose only the three standard window buttons for WeChat 4.2.
+// Never infer a recipient for a write operation from recognized text.
+func montereyRead(_ client: NSRunningApplication) {
+    guard ["status", "list", "read"].contains(command) else {
+        cliError("WeChat controls unavailable. Monterey OCR supports only status, list and read.")
+    }
+    guard CGPreflightScreenCaptureAccess() else {
+        cliError("Allow Screen Recording for Terminal in Security & Privacy, then restart Terminal.")
+    }
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+    let candidates = windows.filter { row in
+        guard row["kCGWindowOwnerPID"] as? Int32 == client.processIdentifier,
+              row["kCGWindowLayer"] as? Int == 0,
+              let bounds = row["kCGWindowBounds"] as? [String:Double] else { return false }
+        return (bounds["Width"] ?? 0) >= 680 && (bounds["Height"] ?? 0) >= 460
+    }
+    guard candidates.count == 1, let row = candidates.first,
+          let id = row["kCGWindowNumber"] as? UInt32,
+          let bounds = row["kCGWindowBounds"] as? [String:Double],
+          let width = bounds["Width"], let height = bounds["Height"],
+          let image = CGWindowListCreateImage(.null,.optionIncludingWindow,id,[.boundsIgnoreFraming,.bestResolution])
+    else { cliError("Open a single WeChat main window and select a chat.") }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = ["zh-Hans","en-US"]
+    request.usesLanguageCorrection = false
+    do { try VNImageRequestHandler(cgImage:image,options:[:]).perform([request]) }
+    catch { cliError("Vision OCR failed: \(error)") }
+    struct Line {
+        let text: String
+        let x,y: Double
+    }
+    let lines = (request.results ?? []).compactMap { obs -> Line? in
+        guard let text = obs.topCandidates(1).first?.string else { return nil }
+        return Line(text:text,x:Double(obs.boundingBox.minX)*width,y:(1-Double(obs.boundingBox.midY))*height)
+    }.sorted { $0.y < $1.y }
+    let titles = lines.filter { $0.y < 52 && $0.x > 230 && $0.x < width-165 }
+    guard titles.count == 1, let header = titles.first else { cliError("Cannot verify chat header. Select a chat and retry.") }
+    let title = header.text
+    let metadata: [String:Any] = ["source":"ocr","scope":"currentChat","unreadKnown":false]
+    switch command {
+    case "status":
+        var status = metadata
+        status["currentChat"] = title
+        if jsonMode { outputJSON(status) } else { print("Current chat (OCR): \(title)") }
+    case "list":
+        var chat = metadata
+        chat["name"] = title
+        if jsonMode { outputJSON([chat]) } else { print(title) }
+    default:
+        guard readName.isEmpty || readName == title else { cliError("Open the exact requested chat first. OCR will not switch chats.") }
+        // Keep the sidebar, centered timestamps and draft input out of the result.
+        let visible = lines.filter { line in
+            guard line.x >= header.x-12, line.y > 65, line.y < height-150 else { return false }
+            return line.text.range(of: #"^(今天|昨天|星期[一二三四五六日])?\s*([上下]午)?\s*\d{1,2}[:：]\d{2}$"#, options: .regularExpression) == nil
+        }
+        let rows = visible.suffix(last > 0 ? last : visible.count)
+        if jsonMode { outputJSON(rows.map { ["content":$0.text,"source":"ocr"] }) }
+        else { for line in rows { print(line.text) } }
+    }
+}
+
 guard AXIsProcessTrusted() else { cliError("Enable Accessibility for your terminal in System Settings > Privacy & Security.") }
 guard let client = NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.xinWeChat").first else { cliError("WeChat is not running") }
 if navigation(app) == nil && getWindow(app).flatMap(getSplitGroup) == nil {
@@ -3054,6 +3118,11 @@ if let nav = navigation(app) {
     exit(0)
 }
 if drySend || forwardDry || attachment?.dry == true { cliError("Dry run requires the WeChat 4.2 chat view. Nothing sent.") }
+if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 12,
+   !axChildren(app).contains(where: { axRole($0) == "AXWindow" && getSplitGroup($0) != nil }) {
+    montereyRead(client)
+    exit(0)
+}
 guard let win = axChildren(app).first(where:{ axRole($0) == "AXWindow" && getSplitGroup($0) != nil }),
       let sg = getSplitGroup(win) else { cliError("No accessible WeChat chat window. Sign in and open the main window.") }
 
