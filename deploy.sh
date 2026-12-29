@@ -13,4 +13,6 @@ swiftc Sources/main.swift -o "$tmp/wechat"
 "$tmp/wechat" --help >/dev/null
 mv -f "$tmp/wechat" ./wechat
 ln -sfn "$PWD/wechat" "$target/wechat"
+ln -sfn "$PWD/Bridge/monitor.py" "$target/monitor.py"
+ln -sfn "$PWD/Bridge/start.command" "$target/启动桥接.command"
 echo "Deployed $branch $(git rev-parse --short HEAD)"

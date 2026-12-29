@@ -3045,11 +3045,109 @@ if command == "hide" { cmdHide(); exit(0) }
 if command == "show" { cmdShow(); exit(0) }
 import Vision
 
+struct EditorError: Error { let reason: String }
+
+// Clipboard round-trip checks the exact draft, including line breaks, before Return.
+func montereyReply(_ client: NSRunningApplication, id: UInt32, bounds: [String:Double],
+                   headerX: Double, headerY: Double, imageForReply: CGImage, dry: Bool) throws {
+    func fail(_ s:String) throws -> Never { throw EditorError(reason:s) }
+    guard let x=bounds["X"], let y=bounds["Y"], let w=bounds["Width"], let h=bounds["Height"],
+          headerX > 260, headerX < w-230 else { try fail("Unsupported chat layout") }
+    let point=CGPoint(x:x+headerX+105,y:y+h-96)
+    func capture() throws -> CGImage {
+        let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]] ?? []
+        let front=rows.first { row in
+            guard row["kCGWindowLayer"] as? Int == 0,
+                  let b=row["kCGWindowBounds"] as? [String:Double],
+                  let l=b["X"],let t=b["Y"],let width=b["Width"],let height=b["Height"] else {return false}
+            return CGRect(x:l,y:t,width:width,height:height).contains(point)
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == client.processIdentifier,
+              front?["kCGWindowNumber"] as? UInt32 == id,
+              front?["kCGWindowBounds"] as? [String:Double] == bounds,
+              let img=CGWindowListCreateImage(.null,.optionIncludingWindow,id,[.boundsIgnoreFraming,.bestResolution])
+        else {try fail("WeChat focus or geometry changed")}
+        return img
+    }
+    func header(_ image:CGImage) throws -> Data {
+        let scale=Double(image.width)/w
+        guard let crop=image.cropping(to:CGRect(x:(headerX-4)*scale,y:(headerY-13)*scale,
+                                               width:(w-headerX-160)*scale,height:26*scale)),
+              let data=crop.dataProvider?.data else {try fail("Cannot check title")}
+        return NSBitmapImageRep(cgImage:crop).representation(using:.png,properties:[:]) ?? (data as Data)
+    }
+    client.activate(options:[.activateIgnoringOtherApps])
+    usleep(400000)
+    let original=try header(imageForReply)
+    func check() throws {
+        guard try header(capture()) == original else {try fail("Chat changed during reply")}
+    }
+    try check()
+    if dry {return}
+    let board=NSPasteboard.general
+    let saved=(board.pasteboardItems ?? []).map { item -> NSPasteboardItem in
+        let copy=NSPasteboardItem()
+        for type in item.types {if let data=item.data(forType:type){copy.setData(data,forType:type)}}
+        return copy
+    }
+    var owned=board.changeCount
+    defer {
+        if board.changeCount == owned {
+            board.clearContents()
+            if !saved.isEmpty {board.writeObjects(saved)}
+        }
+    }
+    func key(_ code:CGKeyCode, cmd:Bool=true) throws {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == client.processIdentifier else {try fail("Focus lost")}
+        for down in [true,false] {
+            guard let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down) else {try fail("Keyboard unavailable")}
+            e.flags=cmd ? .maskCommand : []
+            e.postToPid(client.processIdentifier)
+        }
+        usleep(180000)
+    }
+    func setClipboard(_ s:String) throws {
+        guard board.changeCount == owned else {try fail("Clipboard changed")}
+        board.clearContents()
+        guard board.setString(s,forType:.string) else {try fail("Clipboard unavailable")}
+        owned=board.changeCount
+    }
+    func draft() throws -> String {
+        try setClipboard(UUID().uuidString)
+        try key(0)
+        try key(8)
+        usleep(180000)
+        if board.changeCount == owned {return ""}
+        owned=board.changeCount
+        return board.string(forType:.string) ?? "<attachment>"
+    }
+    for type in [CGEventType.mouseMoved,.leftMouseDown,.leftMouseUp] {
+        guard let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:.left) else {try fail("Cannot focus editor")}
+        e.setIntegerValueField(.mouseEventClickState,value:1)
+        e.post(tap:.cghidEventTap)
+        usleep(60000)
+    }
+    try check()
+    guard try draft().isEmpty else {try fail("Existing draft; left untouched")}
+    try check()
+    try setClipboard(messageText)
+    try key(9)
+    usleep(250000)
+    try check()
+    guard try draft() == messageText else {try fail("Draft verification failed; nothing submitted")}
+    try key(124,cmd:false)
+    try check()
+    try key(36,cmd:false)
+    usleep(750000)
+    try check()
+    guard try draft().isEmpty else {try fail("Editor not cleared; do not retry")}
+}
+
 // Monterey can expose only the three standard window buttons for WeChat 4.2.
 // Never infer a recipient for a write operation from recognized text.
-func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) {
-    guard ["status", "list", "read"].contains(command) else {
-        cliError("WeChat controls unavailable. Monterey OCR supports only status, list and read.")
+func montereyRead(_ client: NSRunningApplication, maySelectChat: Bool = true) {
+    guard ["status", "list", "read", "reply"].contains(command) else {
+        cliError("WeChat controls unavailable. Monterey OCR supports status, list, read and reply.")
     }
     guard CGPreflightScreenCaptureAccess() else {
         cliError("Allow Screen Recording for Terminal in Security & Privacy, then restart Terminal.")
@@ -3081,14 +3179,30 @@ func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) 
         guard let text = obs.topCandidates(1).first?.string else { return nil }
         return Line(text:text,x:Double(obs.boundingBox.minX)*width,y:(1-Double(obs.boundingBox.midY))*height)
     }.sorted { $0.y < $1.y }
-    let titles = lines.filter { $0.y < 52 && $0.x > 230 && $0.x < width-165 }
-    // The bridge explicitly requests File Transfer. Never click a preview,
+    let titles = lines.filter { $0.y < 52 && $0.x > 280 && $0.x < width-165 }
+    // The bridge explicitly requests an allowed conversation. Never click a preview,
     // another chat, or a second time if verification after the click fails.
     let helper = "文件传输助手"
-    if command == "read", readName == helper, maySelectHelper,
-       !titles.contains(where: { $0.text == helper }) {
+    let target = command == "reply" ? (sendArgs.first ?? "") : readName
+    let env = ProcessInfo.processInfo.environment
+    let group = env["WECHAT_OCR_GROUP"] ?? ""
+    func matches(_ text:String) -> Bool {
+        if text == target {return true}
+        return !group.isEmpty && target == group && text.replacingOccurrences(of:#"\s*[(（]\d+[)）]$"#,with:"",options:.regularExpression) == group
+    }
+    let authorized = target == helper || (!target.isEmpty && target == env["WECHAT_OCR_TARGET"])
+    let sidebar = lines.filter { (90...150).contains($0.x) && $0.y > 55 && abs(($0.y-75).remainder(dividingBy:65)) < 8 }
+    if command == "list", env["WECHAT_OCR_POLL"] == "1", jsonMode {
+        outputJSON(sidebar.map { row -> [String:Any] in
+            let preview = lines.first { abs($0.x-row.x)<12 && (12...28).contains($0.y-row.y) }
+            return ["name":row.text,"preview":preview?.text ?? "","unread":0]
+        })
+        return
+    }
+    if command == "read", authorized, maySelectChat,
+       !titles.contains(where: { matches($0.text) }) {
         let hits = lines.filter { line in
-            guard line.text == helper, (90...150).contains(line.x),
+            guard line.text == target, (90...150).contains(line.x),
                   line.y > 55, line.y < height-12 else { return false }
             // WeChat 4.2 default layout: title at 75pt, then every 65pt.
             let offset = (line.y-75).remainder(dividingBy: 65)
@@ -3096,7 +3210,7 @@ func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) 
         }
         guard hits.count == 1, let hit = hits.first,
               let left = bounds["X"], let top = bounds["Y"] else {
-            cliError("请让文件传输助手在微信侧栏可见，或手动打开该会话。")
+            cliError("请让目标会话在微信侧栏可见，或手动打开该会话。")
         }
         let point = CGPoint(x:left+hit.x+20, y:top+hit.y)
         client.activate(options:[.activateIgnoringOtherApps])
@@ -3109,7 +3223,7 @@ func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) 
                   let w = rect["Width"], let h = rect["Height"] else { return false }
             return CGRect(x:x,y:y,width:w,height:h).contains(point)
         }
-        guard client.isActive, front?["kCGWindowNumber"] as? UInt32 == id,
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == client.processIdentifier, front?["kCGWindowNumber"] as? UInt32 == id,
               front?["kCGWindowBounds"] as? [String:Double] == bounds else {
             cliError("微信主窗口已移动或被遮挡，请重试。")
         }
@@ -3122,10 +3236,25 @@ func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) 
             usleep(60000)
         }
         usleep(600000)
-        return montereyRead(client, maySelectHelper:false)
+        return montereyRead(client, maySelectChat:false)
     }
     guard titles.count == 1, let header = titles.first else { cliError("Cannot verify chat header. Select a chat and retry.") }
-    let title = header.text
+    let title = matches(header.text) ? target : header.text
+    if env["WECHAT_OCR_TARGET"] != nil && (command == "reply" || command == "read") {
+        guard sidebar.filter({$0.text == target}).count == 1 else {cliError("Target absent or ambiguous")}
+        if target == group && header.text == target {cliError("Missing group member count")}
+    }
+    if command == "reply" {
+        guard authorized, target == title, sidebar.filter({$0.text == target}).count == 1 else {
+            cliError("Recipient not authorized or chat mismatch")
+        }
+        guard !lines.contains(where: {$0.x > header.x-10 && $0.y > height-135 && $0.y < height-55}) else {cliError("Draft detected")}
+        do {
+            try montereyReply(client,id:id,bounds:bounds,headerX:header.x,headerY:header.y,imageForReply:image,dry:drySend)
+        } catch let err as EditorError {cliError(err.reason)} catch {cliError("Reply verification failed")}
+        outputJSON(["sent":!drySend,"dryRun":drySend])
+        return
+    }
     let metadata: [String:Any] = ["source":"ocr","scope":"currentChat","unreadKnown":false]
     switch command {
     case "status":
@@ -3144,13 +3273,35 @@ func montereyRead(_ client: NSRunningApplication, maySelectHelper: Bool = true) 
             return line.text.range(of: #"^(今天|昨天|星期[一二三四五六日])?\s*([上下]午)?\s*\d{1,2}[:：]\d{2}$"#, options: .regularExpression) == nil
         }
         let rows = visible.suffix(last > 0 ? last : visible.count)
-        if jsonMode { outputJSON(rows.map { ["content":$0.text,"source":"ocr"] }) }
+        if jsonMode {
+            let bitmap = NSBitmapImageRep(cgImage:image)
+            outputJSON(rows.map { line -> [String:Any] in
+                // Incoming text begins near the left avatar. Right-aligned
+                // bubbles and green outgoing bubbles must never trigger replies.
+                let px = Int((line.x-5)*Double(image.width)/width)
+                let py = Int(line.y*Double(image.height)/height)
+                let color = bitmap.colorAt(x:px,y:py)?.usingColorSpace(.deviceRGB)
+                let green = (color?.greenComponent ?? 0) - (color?.redComponent ?? 0) > 0.09
+                let incoming = (59...86).contains(line.x-header.x) && !green
+                return ["content":line.text,"source":"ocr","incoming":incoming]
+            })
+        }
         else { for line in rows { print(line.text) } }
     }
 }
 
 guard AXIsProcessTrusted() else { cliError("Enable Accessibility for your terminal in System Settings > Privacy & Security.") }
 guard let client = NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.xinWeChat").first else { cliError("WeChat is not running") }
+if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 12,
+   ProcessInfo.processInfo.environment["WECHAT_OCR_POLL"] == "1",
+   ["list","read","reply"].contains(command) {
+    if command != "list" {
+        client.activate(options:[.activateIgnoringOtherApps])
+        usleep(400000)
+    }
+    montereyRead(client)
+    exit(0)
+}
 if navigation(app) == nil && getWindow(app).flatMap(getSplitGroup) == nil {
     client.activate(options:[.activateIgnoringOtherApps])
     for _ in 0..<10 { usleep(100_000); if navigation(app) != nil { break } }
@@ -3159,12 +3310,13 @@ if let nav = navigation(app) {
     modernCommand(app,client:client,nav:nav)
     exit(0)
 }
-if drySend || forwardDry || attachment?.dry == true { cliError("Dry run requires the WeChat 4.2 chat view. Nothing sent.") }
+if (drySend && !(command == "reply" && ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 12)) || forwardDry || attachment?.dry == true { cliError("Dry run requires the WeChat 4.2 chat view. Nothing sent.") }
 if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 12,
    !axChildren(app).contains(where: { axRole($0) == "AXWindow" && getSplitGroup($0) != nil }) {
     montereyRead(client)
     exit(0)
 }
+if drySend { cliError("Dry run requires a verified chat") }
 guard let win = axChildren(app).first(where:{ axRole($0) == "AXWindow" && getSplitGroup($0) != nil }),
       let sg = getSplitGroup(win) else { cliError("No accessible WeChat chat window. Sign in and open the main window.") }
 
