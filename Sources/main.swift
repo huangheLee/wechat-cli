@@ -34,13 +34,29 @@ struct CachedChat: Codable {
     var isMuted: Bool
 }
 
-func saveCache(_ chats: [ChatItem]) {
+func saveCache(_ chats: [ChatItem]) throws {
     let cached = CachedData(
         chats: chats.map { CachedChat(name: $0.name, lastMsg: $0.lastMessage, time: $0.time, unread: $0.unread, isMuted: $0.muted) },
         timestamp: Date().timeIntervalSince1970
     )
-    if let data = try? JSONEncoder().encode(cached) {
-        try? data.write(to: URL(fileURLWithPath: cacheFile))
+    let data = try JSONEncoder().encode(cached)
+    // Chat previews must remain private even during an atomic replacement.
+    let previousMask = umask(0o077)
+    defer { umask(previousMask) }
+    try data.write(to: URL(fileURLWithPath: cacheFile), options: .atomic)
+}
+
+func refreshCache(_ chats: [ChatItem]) {
+    guard !chats.isEmpty else {
+        fputs("Error: No readable chats. Cache unchanged. Open the Chats tab and retry.\n", stderr)
+        exit(1)
+    }
+    do {
+        try saveCache(chats)
+        print("Cache refreshed (\(chats.count) chats)")
+    } catch {
+        fputs("Error: Cannot refresh cache: \(error.localizedDescription)\n", stderr)
+        exit(1)
     }
 }
 
@@ -138,7 +154,7 @@ struct ChatItem {
     }
 }
 
-struct Message {
+struct Message: Encodable {
     let sender: String
     let content: String
     let isTimestamp: Bool
@@ -197,7 +213,7 @@ func parseMessage(_ raw: String) -> Message {
     return Message(sender: "", content: raw, isTimestamp: false)
 }
 
-func getChatList(_ sg: AXUIElement) -> [ChatItem] {
+func getChatList(_ sg: AXUIElement, cache: Bool = true) -> [ChatItem] {
     guard let table = getTable(sg) else { return [] }
     let rows = axChildren(table).filter { axRole($0) == "AXRow" }
     var chats: [ChatItem] = []
@@ -210,7 +226,7 @@ func getChatList(_ sg: AXUIElement) -> [ChatItem] {
             }
         }
     }
-    saveCache(chats)
+    if cache { try? saveCache(chats) }
     return chats
 }
 func findChat(_ sg: AXUIElement, name searchName: String) -> ChatItem? {
@@ -542,20 +558,257 @@ func cachedRecent(_ n: Int, _ jsonMode: Bool) -> Bool {
     return true
 }
 
-func cmdList(_ sg: AXUIElement) {
-    let chats = getChatList(sg)
+// WeChat 4.2 exposes sidebar rows as newline-delimited static text.
+func sidebarChat(_ row: AXUIElement) -> ChatItem? {
+    guard let label = axName(row) ?? axAXValue(row) else { return nil }
+    var fields = label.components(separatedBy: "\n")
+    guard fields.count > 1, !fields[0].isEmpty else { return nil }
+    let name = fields.removeFirst()
+    while fields.last == "" { fields.removeLast() }
+    let sticky = fields.first == "已置顶" || fields.first == "Sticky on Top"
+    if sticky { fields.removeFirst() }
+    let muted = fields.last == "消息免打扰" || fields.last == "Mute Notifications"
+    if muted { fields.removeLast() }
+    var unread = 0
+    if fields.count >= 3, let flag = fields.first?.trimmingCharacters(in: .whitespaces),
+       flag.range(of: #"^\[\d+条\]$"#, options: .regularExpression) != nil {
+        unread = Int(flag.dropFirst().prefix(while: { $0.isNumber })) ?? 0
+        fields.removeFirst()
+    } else if let flag = fields.first,
+       flag.range(of: #"^\d+(条未读消息|条未读| unread messages?)$"#, options: .regularExpression) != nil {
+        unread = Int(flag.prefix(while: { $0.isNumber })) ?? 0
+        fields.removeFirst()
+    }
+    let time = fields.count > 1 ? fields.removeLast() : ""
+    return ChatItem(name: name, lastMessage: fields.joined(separator: "\n"), time: time,
+                    unread: unread, muted: muted, sticky: sticky, rowElement: row, outerRow: nil)
+}
+
+func sidebarPane(_ app: AXUIElement) -> AXUIElement? {
+    let windows = axValue(app, kAXWindowsAttribute) as? [AXUIElement] ?? axChildren(app)
+    for window in windows where axRole(window) == "AXWindow" {
+        for group in axChildren(window) where axRole(group) == "AXGroup" {
+            for outer in axChildren(group) where axRole(outer) == "AXSplitGroup" {
+                for pane in axChildren(outer) where axRole(pane) == "AXSplitGroup" {
+                    if child(pane, "AXList") != nil { return pane }
+                }
+            }
+        }
+    }
+    return nil
+}
+
+func child(_ parent: AXUIElement, _ role: String) -> AXUIElement? {
+    axChildren(parent).first { axRole($0) == role }
+}
+
+func sidebarChats(_ app: AXUIElement) -> [ChatItem]? {
+    guard let pane = sidebarPane(app), let list = child(pane, "AXList") else { return nil }
+    return axChildren(list).filter { axRole($0) == "AXStaticText" }.compactMap(sidebarChat)
+}
+
+func chatHeader(_ app: AXUIElement) -> AXUIElement? {
+    guard let pane = sidebarPane(app), let panel = child(pane, "AXGroup"),
+          let split = child(panel, "AXSplitGroup"), let header = child(split, "AXGroup") else { return nil }
+    return header
+}
+
+// WeChat can append its voice-input hint after a sheet closes.
+func editorMatches(_ input: AXUIElement, _ name: String) -> Bool {
+    guard let value = axName(input) else { return false }
+    return value == name || value == name + "长按鼠标 语音输入"
+}
+
+func currentTitle(_ app: AXUIElement) -> String? {
+    guard let header = chatHeader(app), let title = child(header, "AXStaticText") else { return nil }
+    guard let displayed = axName(title) ?? axAXValue(title) else { return nil }
+    // Only strip a group count when the editor independently names that group.
+    if let body = child(header, "AXSplitGroup"), let input = child(body, "AXTextArea"),
+       let count = displayed.range(of: #" *\([0-9]+\)$"#, options: .regularExpression) {
+        let name = String(displayed[..<count.lowerBound])
+        if !name.isEmpty && editorMatches(input, name) { return name }
+    }
+    return displayed
+}
+
+func beginSearch(_ app: AXUIElement, pid: pid_t, name: String) -> Bool {
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 3, keyDown: down)
+        event?.flags = .maskCommand
+        event?.postToPid(pid)
+    }
+    usleep(400_000)
+    guard let focus = axValue(app, kAXFocusedUIElementAttribute) else { return false }
+    let field = focus as! AXUIElement
+    guard axRole(field) == "AXTextArea", ["搜索", "Search"].contains(axName(field) ?? ""),
+          AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, name as CFString) == .success else { return false }
+    usleep(500_000)
+    return true
+}
+
+func selectSearchResult(_ app: AXUIElement, client: NSRunningApplication, name: String) {
+    guard beginSearch(app, pid: client.processIdentifier, name: name) else {
+        cliError("Cannot focus the WeChat search field")
+    }
+    var ambiguous = false
+    var previous: AXUIElement?
+    for _ in 0..<12 {
+        usleep(120_000)
+        guard client.isActive else { cliError("WeChat lost focus during search") }
+        var frequent: [AXUIElement] = []
+        var matches: [AXUIElement] = []
+        for window in axChildren(app) where axRole(window) == "AXWindow" {
+            guard let results = child(window, "AXList") else { continue }
+            var section = ""
+            for row in axChildren(results) {
+                guard let label = axName(row) else { continue }
+                let identifier = axValue(row, "AXIdentifier") as? String ?? ""
+                if !identifier.hasPrefix("search_item_") {
+                    if ["聊天记录", "Chat History", "更多", "More", "搜索网络", "Search the Web"].contains(label) { break }
+                    section = label
+                    continue
+                }
+                guard label == name else { continue }
+                if ["最常使用", "Frequently Used", "Most Used"].contains(section) {
+                    frequent.append(row)
+                } else {
+                    matches.append(row)
+                }
+            }
+        }
+        // WeChat can repeat the same result in the frequent and regular sections.
+        let candidates = matches.isEmpty ? frequent : matches
+        ambiguous = candidates.count > 1
+        guard candidates.count == 1 else { previous = nil; continue }
+        let row = candidates[0]
+        if let previous = previous, CFEqual(previous, row), clickChatRow(row) { return }
+        previous = row
+    }
+    dismissPopup(app)
+    if ambiguous { cliError("Multiple exact WeChat results for \(name)") }
+    if previous != nil { cliError("WeChat search result is not clickable: \(name)") }
+    cliError("No exact WeChat search result for \(name)")
+}
+
+// WeChat 4.2 rows have no AXPress action. Check the hit target before clicking.
+func clickChatRow(_ row: AXUIElement, right: Bool = false, menu: AXUIElement? = nil, bubbleEdge: CGFloat? = nil) -> Bool {
+    guard let pos = axValue(row, kAXPositionAttribute), let size = axValue(row, kAXSizeAttribute) else { return false }
+    var point = CGPoint.zero
+    var bounds = CGSize.zero
+    guard AXValueGetValue(pos as! AXValue, .cgPoint, &point),
+          AXValueGetValue(size as! AXValue, .cgSize, &bounds) else { return false }
+    if let edge = bubbleEdge {
+        guard bounds.width > abs(edge), bounds.height > 18 else { return false }
+        point.x += edge > 0 ? bounds.width - edge : -edge
+        point.y += 18
+    } else {
+        point.x += bounds.width / 2
+        point.y += bounds.height / 2
+    }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+          let hit = hit else { return false }
+    if !CFEqual(hit, row) && menu.map({ CFEqual(hit, $0) }) != true {
+        // The button caption may be the hit target instead of the containing button.
+        guard axRole(row) == "AXButton", ["AXStaticText","AXButton"].contains(axRole(hit) ?? ""),
+              let parent = axValue(hit, kAXParentAttribute), CFEqual(parent, row) else { return false }
+    }
+    let events: [CGEventType] = right ? [.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp]
+    for type in events {
+        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: right ? .right : .left)
+        event?.setIntegerValueField(.mouseEventClickState, value: 1)
+        event?.post(tap: .cghidEventTap)
+        usleep(50_000)
+    }
+    return true
+}
+
+func setSidebarChat(_ app: AXUIElement, client: NSRunningApplication, name: String, action: String) {
+    func fail(_ message: String) -> Never {
+        fputs("Error: \(message) (\(action) \(name))\n", stderr)
+        exit(1)
+    }
+    func target() -> ChatItem? {
+        let matches = sidebarChats(app)?.filter { $0.name == name } ?? []
+        return matches.count == 1 ? matches[0] : nil
+    }
+    let labels: [String]
+    let key: KeyPath<ChatItem, Bool>
+    let desired: Bool
+    switch action {
+    case "mute": (labels, key, desired) = (["消息免打扰", "Mute Notifications"], \.muted, true)
+    case "unmute": (labels, key, desired) = (["允许消息通知", "取消消息免打扰", "Unmute Notifications"], \.muted, false)
+    case "pin": (labels, key, desired) = (["置顶", "Sticky on Top"], \.sticky, true)
+    case "unpin": (labels, key, desired) = (["取消置顶", "Unstick from Top"], \.sticky, false)
+    default: fail("Unknown chat setting")
+    }
+    func menus() -> [AXUIElement] {
+        axChildren(app).filter { axRole($0) == "AXWindow" }.compactMap { child($0, "AXMenu") }
+    }
+    guard let chat = target(), let row = chat.rowElement else { fail("Expected one exact match in the chat sidebar") }
+    if chat[keyPath: key] != desired {
+        guard client.isActive, menus().isEmpty, clickChatRow(row, right: true) else { fail("Close any menus and make the chat visible") }
+        for _ in 0..<10 {
+            usleep(80_000)
+            if !menus().isEmpty { break }
+        }
+        let visible = menus()
+        guard visible.count == 1 else { fail("Could not identify the chat menu") }
+        let items = axChildren(visible[0]).filter { axRole($0) == "AXMenuItem" && labels.contains(axName($0) ?? "") }
+        guard items.count == 1, client.isActive, sidebarChat(row)?.name == name,
+              clickChatRow(items[0], menu: visible[0]) else {
+            AXUIElementPerformAction(visible[0], kAXCancelAction as CFString)
+            fail("Cannot select the requested menu item")
+        }
+        for _ in 0..<20 {
+            usleep(120_000)
+            if target()?[keyPath: key] == desired { break }
+        }
+        guard target()?[keyPath: key] == desired else { fail("Could not verify the new state. Check the chat in WeChat") }
+    }
+    print(jsonMode ? "{\"ok\":true,\"chat\":\"\(jesc(name))\",\"action\":\"\(action)\"}" : "OK: \(action) \(name)")
+}
+
+func openSidebar(_ app: AXUIElement, client: NSRunningApplication, name: String, announce: Bool = true) {
+    if currentTitle(app) != name {
+        let matches = sidebarChats(app)?.filter { $0.name == name } ?? []
+        guard matches.count <= 1 else { cliError("Multiple sidebar chats named \(name)") }
+        guard client.isActive else { cliError("WeChat is not in the foreground") }
+        // The AX list includes offscreen rows. A failed hit test posts no
+        // mouse events, so it is safe to fall back to an exact search.
+        if matches.first?.rowElement.map({ clickChatRow($0) }) != true {
+            selectSearchResult(app, client: client, name: name)
+        }
+        for _ in 0..<15 {
+            usleep(100_000)
+            if currentTitle(app) == name { break }
+        }
+    }
+    guard currentTitle(app) == name else {
+        fputs("Error: Could not verify chat title for \(name)\n", stderr)
+        exit(1)
+    }
+    guard announce else { return }
+    print(jsonMode ? "{\"ok\":true,\"opened\":\"\(jesc(name))\"}" : "Opened: \(name)")
+}
+
+func printChats(_ chats: [ChatItem]) {
     if jsonMode { print("[" + chats.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else { for (i, c) in chats.enumerated() { printChat(c, index: i+1) }; print("\nTotal: \(chats.count) chats") }
 }
 
-func cmdUnread(_ sg: AXUIElement) {
-    let chats = getChatList(sg).filter { $0.unread > 0 }
+func printUnread(_ items: [ChatItem]) {
+    let chats = items.filter { $0.unread > 0 }
     if jsonMode { print("[" + chats.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else { for (i, c) in chats.enumerated() { printChat(c, index: i+1) }; print("\nTotal: \(chats.count) unread chats") }
 }
 
 func cmdSearch(_ sg: AXUIElement, query: String) {
-    let results = getChatList(sg).filter { $0.name.localizedCaseInsensitiveContains(query) }
+    printSearch(getChatList(sg),query:query)
+}
+
+func printSearch(_ chats:[ChatItem], query:String) {
+    let results = chats.filter { $0.name.localizedCaseInsensitiveContains(query) }
     if jsonMode { print("[" + results.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else if results.isEmpty { print("No chat found") }
     else { for (i, c) in results.enumerated() { printChat(c, index: i+1) } }
@@ -568,12 +821,267 @@ func cmdOpen(_ sg: AXUIElement, query: String) {
     }
 }
 
+func readSidebar(_ app: AXUIElement, client: NSRunningApplication, name: String, last: Int) -> [Message] {
+    if !name.isEmpty { openSidebar(app, client: client, name: name, announce: false) }
+    guard let expected = name.isEmpty ? currentTitle(app) : name, !expected.isEmpty else {
+        fputs("Error: Select a chat first.\n", stderr)
+        exit(1)
+    }
+    for attempt in 0..<12 {
+        usleep(100_000)
+        guard let header = chatHeader(app), currentTitle(app) == expected,
+              let body = child(header, "AXSplitGroup"), let list = child(body, "AXList") else { continue }
+        let rows = axChildren(list).filter { axRole($0) == "AXStaticText" }
+        let labels = rows.compactMap { axName($0) ?? axAXValue($0) }.filter { !$0.isEmpty }
+        if labels.isEmpty && attempt < 11 { continue }
+        guard currentTitle(app) == expected else { break }
+        let messages = labels.suffix(last > 0 ? last : labels.count).map { text in
+            let timestamp = text.range(of: #"^(?:(?:昨天|前天|星期[一二三四五六日]|周[一二三四五六日]|(?:\d{4}年)?\d{1,2}月\d{1,2}日)\s*)?(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#, options: .regularExpression) != nil
+            return Message(sender: "", content: text, isTimestamp: timestamp)
+        }
+        return messages
+    }
+    fputs("Error: Cannot verify the message list for \(expected).\n", stderr)
+    exit(1)
+}
+
 func cmdRead(_ sg: AXUIElement, query: String, last n: Int = 0) {
     if !query.isEmpty { if !openChat(sg, name: query) { exit(1) } }
-    let msgs = readMessages(sg, last: n)
+    printMessages(readMessages(sg, last: n))
+}
+
+func printMessages(_ msgs: [Message]) {
     if jsonMode { print("[" + msgs.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else if msgs.isEmpty { print("No messages (open a chat first)") }
     else { for m in msgs { printMessage(m) } }
+}
+
+// WeChat appends the previous quote to a message row, but only the reply
+// body is included when that row is quoted again.
+func quoteSource(_ label: String) -> String {
+    guard let suffix = label.range(of: #"\n(?:引用 [^\n]+ 的消息\s*[:：]|Quote [^\n]+ : )"#, options: .regularExpression) else { return label }
+    return String(label[..<suffix.lowerBound])
+}
+
+func matchesQuote(_ preview: String?, source: String) -> Bool {
+    let text = quoteSource(source)
+    guard let preview = preview, !text.isEmpty,
+          let prefix = preview.range(of: #"^(?:引用 [^\n]+ 的消息\s*[:：] ?|Quote [^\n]+ : )"#, options: .regularExpression) else { return false }
+    return preview[prefix.upperBound...] == text
+}
+
+func quotePreview(_ body: AXUIElement) -> String? {
+    for group in axChildren(body) where axRole(group) == "AXGroup" {
+        if let label = axName(group), label.contains("引用") || label.contains("Quote") { return label }
+    }
+    return nil
+}
+
+func activateQuote(_ app: AXUIElement, client: NSRunningApplication, name: String,
+                   body: AXUIElement, list: AXUIElement, text: String) -> Bool {
+    func menus() -> [AXUIElement] {
+        axChildren(app).filter { axRole($0) == "AXWindow" }.compactMap { child($0, "AXMenu") }
+    }
+    guard !text.isEmpty, menus().isEmpty, let row = axChildren(list).last,
+          axRole(row) == "AXStaticText", axName(row) == text else { return false }
+    if let existing = quotePreview(body) {
+        return matchesQuote(existing, source: text)
+    }
+    guard chooseMessageItem(app,client:client,name:name,list:list,row:row,labels:["引用","Quote"]) else { return false }
+    for _ in 0..<10 {
+        usleep(100_000)
+        if matchesQuote(quotePreview(body), source:text) { return true }
+    }
+    return false
+}
+
+func chooseMessageItem(_ app: AXUIElement, client: NSRunningApplication, name: String,
+                       list: AXUIElement, row: AXUIElement, labels: [String]) -> Bool {
+    func menus() -> [AXUIElement] {
+        axChildren(app).filter { axRole($0) == "AXWindow" }.compactMap { child($0, "AXMenu") }
+    }
+    // A message row spans the list. Try the outgoing and incoming bubble positions.
+    for edge in [90.0, -90.0, 76.0, -76.0] {
+        guard client.isActive, currentTitle(app) == name, menus().isEmpty,
+              axChildren(list).last.map({ CFEqual($0, row) }) == true else { return false }
+        guard clickChatRow(row, right: true, bubbleEdge: edge) else { continue }
+        usleep(300_000)
+        let opened = menus()
+        if opened.isEmpty { continue }
+        guard opened.count == 1, client.isActive else { return false }
+        let menu = opened[0]
+        let items = axChildren(menu).filter { axRole($0) == "AXMenuItem" && labels.contains(axName($0) ?? "") }
+        if items.count == 1 {
+            guard currentTitle(app) == name, clickChatRow(items[0], menu: menu) else { return false }
+            return true
+        }
+        for down in [true, false] {
+            CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?.postToPid(client.processIdentifier)
+        }
+        usleep(200_000)
+    }
+    return false
+}
+
+func insertMention(_ app: AXUIElement, client: NSRunningApplication, input: AXUIElement,
+                   chat: String, member: String, message: String) -> Bool {
+    func pickers() -> [AXUIElement] {
+        axChildren(app).filter { axRole($0) == "AXWindow" }.compactMap { child($0, "AXList") }
+    }
+    func typeText(_ text: String, key: CGKeyCode) -> Bool {
+        guard client.isActive, currentTitle(app) == chat, let focused = axValue(app, "AXFocusedUIElement"),
+              CFEqual(focused, input) else { return false }
+        let units = Array(text.utf16)
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) else { return false }
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            event.postToPid(client.processIdentifier)
+        }
+        usleep(400_000)
+        return true
+    }
+    guard pickers().isEmpty, axAXValue(input) == "",
+          AXUIElementSetAttributeValue(input, kAXFocusedAttribute as CFString, true as CFTypeRef) == .success else { return false }
+    usleep(200_000)
+    guard typeText("@", key: 19) else { return false }
+    for _ in 0..<15 {
+        if pickers().contains(where: { axChildren($0).contains(where: { axName($0) == member }) }) { break }
+        usleep(100_000)
+    }
+    let lists = pickers()
+    let rows = lists.flatMap { axChildren($0) }.filter { axRole($0) == "AXStaticText" && axName($0) == member }
+    guard lists.count == 1, rows.count == 1, client.isActive, currentTitle(app) == chat,
+          axAXValue(input) == "@", clickChatRow(rows[0]) else {
+        if currentTitle(app) == chat && axAXValue(input) == "@" {
+            _ = AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, "" as CFString)
+        }
+        return false
+    }
+    for _ in 0..<15 {
+        usleep(100_000)
+        if axAXValue(input) == "\u{fffc}" && pickers().isEmpty { break }
+    }
+    // WeChat represents a selected member as a rich-text attachment. Replacing
+    // AXValue would discard it, so append the body at the insertion point.
+    guard axAXValue(input) == "\u{fffc}", pickers().isEmpty else { return false }
+    return message.isEmpty || (typeText(message, key: 0) && axAXValue(input) == "\u{fffc}" + message)
+}
+
+func sendSidebar(_ app: AXUIElement, client: NSRunningApplication, name: String, message: String, dryRun: Bool, reply: Bool, quote: Bool, member: String? = nil) {
+    func fail(_ reason: String) -> Never {
+        fputs("Error: \(reason)\n", stderr)
+        exit(1)
+    }
+    openSidebar(app, client: client, name: name, announce: false)
+    usleep(250_000)
+    func matchesRecipient() -> Bool {
+        guard client.isActive, currentTitle(app) == name, let chats = sidebarChats(app) else { return false }
+        return chats.filter { $0.name == name }.count <= 1
+    }
+    for _ in 0..<10 {
+        if matchesRecipient(), let header = chatHeader(app), let body = child(header,"AXSplitGroup"),
+           let input = child(body,"AXTextArea"), editorMatches(input, name), child(body,"AXList") != nil { break }
+        usleep(100_000)
+    }
+    guard matchesRecipient(), let header = chatHeader(app), let body = child(header, "AXSplitGroup"),
+          let input = child(body, "AXTextArea"), editorMatches(input, name),
+          let list = child(body, "AXList") else { fail("Cannot verify the recipient and message field for \(name)") }
+    let buttons = axChildren(body).filter { axRole($0) == "AXButton" && ["发送", "Send"].contains(axName($0) ?? "") }
+    guard buttons.count == 1 else { fail("Cannot identify the Send button") }
+    let button = buttons[0]
+    guard axAXValue(input) == "" else { fail("Message field is not empty. Existing draft preserved.") }
+    if member != nil {
+        guard let title = child(header, "AXStaticText"), let raw = axName(title) ?? axAXValue(title),
+              raw != name, currentTitle(app) == name, quotePreview(body) == nil else { fail("Expected a group chat with no active quote") }
+    }
+    if dryRun {
+        if quote {
+            guard let row = axChildren(list).last, let text = axName(row), !quoteSource(text).isEmpty else { fail("No message to quote") }
+            if let existing = quotePreview(body), !matchesQuote(existing, source: text) {
+                fail("Existing quote does not match the last message. Nothing sent.")
+            }
+        }
+        print(jsonMode ? "{\"dryRun\":true,\"recipient\":\"\(jesc(name))\"}" : "Ready: \(name) (dry run, nothing sent)")
+        return
+    }
+    func messages(_ source: AXUIElement) -> [String] {
+        axChildren(source).filter { axRole($0) == "AXStaticText" }.compactMap { axName($0) ?? axAXValue($0) }
+    }
+    let before = messages(list)
+    if quote {
+        guard let text = before.last, !text.isEmpty else { fail("No message to quote") }
+        if let existing = quotePreview(body), !matchesQuote(existing, source: text) {
+            fail("Existing quote does not match the last message. Nothing sent.")
+        }
+        guard activateQuote(app, client: client, name: name, body: body, list: list, text: text),
+              matchesRecipient(), messages(list).last == text else {
+            fail("Cannot verify the last message quote. Check for an existing quote. Nothing sent.")
+        }
+        if message.isEmpty {
+            print(jsonMode ? "{\"ok\":true,\"quoted\":true}" : "Quote activated")
+            return
+        }
+    } else if quotePreview(body) != nil { fail("Existing quote preserved. Clear it before sending.") }
+    let preview = quotePreview(body)
+    let expectedInput: String
+    if let member = member {
+        guard matchesRecipient(), insertMention(app, client: client, input: input, chat: name, member: member, message: message) else {
+            fail("Cannot verify @\(member) and the message. Check the member picker and draft. Nothing sent.")
+        }
+        if message.isEmpty {
+            print(jsonMode ? "{\"ok\":true,\"mentioned\":\"\(jesc(member))\"}" : "Mention inserted. Nothing sent.")
+            return
+        }
+        expectedInput = "\u{fffc}" + message
+    } else {
+        guard matchesRecipient(), axAXValue(input) == "",
+              AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, message as CFString) == .success else {
+            fail("Cannot fill the message field")
+        }
+        expectedInput = message
+    }
+    usleep(300_000)
+    guard matchesRecipient(), editorMatches(input, name), axAXValue(input) == expectedInput,
+          quotePreview(body) == preview, !quote || (matchesQuote(preview, source: before.last ?? "") && messages(list).last == before.last),
+          clickChatRow(button) else { fail("Send stopped before clicking. Check the draft in WeChat.") }
+    // Never retry a send when the UI has not confirmed the first click.
+    for _ in 0..<40 {
+        usleep(150_000)
+        guard let title = currentTitle(app) else { continue }
+        guard title == name else { continue }
+        guard let newHeader = chatHeader(app), let newBody = child(newHeader, "AXSplitGroup"),
+              let editor = child(newBody, "AXTextArea"), editorMatches(editor, name),
+              axAXValue(editor) == "", let updated = child(newBody, "AXList") else { continue }
+        let after = messages(updated)
+        guard after != before, let latest = after.last(where: { !$0.isEmpty }) else { continue }
+        if quote {
+            // WeChat appends the source to the reply in the same accessibility label.
+            guard let original = before.last,
+                  latest.hasPrefix(message + "\n"),
+                  matchesQuote(String(latest.dropFirst(message.count + 1)), source: original),
+                  quotePreview(newBody) == nil else { continue }
+        }
+        if let member = member {
+            // The picker uses the contact remark, but the sent row can show
+            // the group nickname followed by WeChat's four-per-em space.
+            let suffix = "\u{2005}" + message
+            let exact = latest.hasPrefix("@" + member) && latest.dropFirst(member.count + 1).drop(while: { $0.isWhitespace }) == message
+            let nickname = latest.dropLast(suffix.count)
+            guard exact || (latest.hasSuffix(suffix) && nickname.first == "@" && nickname.count > 1 &&
+                            !nickname.contains("\n") && !nickname.contains("\u{2005}")) else { continue }
+        }
+        if member != nil || quote || latest == message {
+            let key = reply ? "replied" : "sent"
+            if let member = member {
+                print(jsonMode ? "{\"ok\":true,\"sent\":\"\(jesc(name))\",\"mentioned\":\"\(jesc(member))\"}" : "Sent to \(name): @\(member) \(message)")
+                return
+            }
+            let verb = reply ? "Replied" : "Sent"
+            print(jsonMode ? "{\"ok\":true,\"\(key)\":\"\(jesc(name))\"}" : "\(verb) to \(name): \(message)")
+            return
+        }
+    }
+    fail("Send status unknown. Check WeChat before retrying to avoid duplicates.")
 }
 
 func cmdSend(_ sg: AXUIElement, name: String, message: String) {
@@ -586,7 +1094,10 @@ func cmdSend(_ sg: AXUIElement, name: String, message: String) {
 
 func cmdHistory(_ sg: AXUIElement, name: String, count: Int) {
     if !openChat(sg, name: name) { exit(1) }
-    let msgs = readMessages(sg, last: count)
+    printHistory(readMessages(sg, last: count), name: name)
+}
+
+func printHistory(_ msgs: [Message], name: String) {
     if jsonMode { print("[" + msgs.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else {
         if msgs.isEmpty { print("No messages in \(name)") }
@@ -596,19 +1107,26 @@ func cmdHistory(_ sg: AXUIElement, name: String, count: Int) {
 
 func cmdMonitor(_ sg: AXUIElement, name: String) {
     if !name.isEmpty { if !openChat(sg, name: name) { exit(1) } }
-    var lastCount = readMessages(sg).count
+    monitorMessages { readMessages(sg) }
+}
+
+func monitorMessages(_ load: () -> [Message]) {
+    var previous = load().map { $0.toJSON() }
     if !jsonMode { print("Monitoring... (Ctrl+C to stop)") }
     while true {
         usleep(2_000_000)
-        let msgs = readMessages(sg)
-        if msgs.count > lastCount {
-            for msg in msgs.suffix(msgs.count - lastCount) {
+        let msgs = load()
+        let current = msgs.map { $0.toJSON() }
+        if current != previous {
+            var overlap = min(previous.count,current.count)
+            while overlap > 0 && !previous.suffix(overlap).elementsEqual(current.prefix(overlap)) { overlap -= 1 }
+            for msg in msgs.dropFirst(overlap) {
                 let ts = ISO8601DateFormatter().string(from: Date())
                 if jsonMode { print("{\"event\":\"message\",\"timestamp\":\"\(ts)\",\"data\":\(msg.toJSON())}") }
                 else { printMessage(msg) }
                 fflush(stdout)
             }
-            lastCount = msgs.count
+            previous = current
         }
     }
 }
@@ -623,24 +1141,44 @@ func cmdReply(_ sg: AXUIElement, name: String, message: String) {
 
 func cmdExport(_ sg: AXUIElement, name: String, path: String?) {
     if !openChat(sg, name: name) { exit(1) }
-    let msgs = readMessages(sg)
-    if msgs.isEmpty { fputs("No messages to export\n", stderr); exit(1) }
-    var out = "# Chat Export: \(name)\n# Date: \(ISO8601DateFormatter().string(from: Date()))\n# Messages: \(msgs.count)\n\n"
-    for m in msgs {
-        if m.isTimestamp { out += "\n--- \(m.content) ---\n" }
-        else if !m.sender.isEmpty { out += "\(m.sender): \(m.content)\n" }
-        else { out += "\(m.content)\n" }
-    }
-    if let p = path {
-        do { try out.write(toFile: p, atomically: true, encoding: .utf8)
-            if jsonMode { print("{\"ok\":true,\"path\":\"\(jesc(p))\",\"messages\":\(msgs.count)}") }
-            else { print("Exported \(msgs.count) messages to \(p)") }
-        } catch { fputs("Write failed: \(error)\n", stderr); exit(1) }
-    } else { print(out) }
+    exportMessages(readMessages(sg), name: name, path: path)
 }
 
-func cmdCount(_ sg: AXUIElement) {
-    let chats = getChatList(sg)
+func exportMessages(_ msgs: [Message], name: String, path: String?) {
+    if msgs.isEmpty { fputs("No messages to export\n", stderr); exit(1) }
+    struct ChatExport: Encodable {
+        let chat: String
+        let date: String
+        let count: Int
+        let messages: [Message]
+    }
+    let date = ISO8601DateFormatter().string(from: Date())
+    do {
+        let data: Data
+        if jsonMode {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            data = try encoder.encode(ChatExport(chat: name, date: date, count: msgs.count, messages: msgs))
+        } else {
+            var out = "# Chat Export: \(name)\n# Date: \(date)\n# Messages: \(msgs.count)\n\n"
+            for m in msgs {
+                if m.isTimestamp { out += "\n--- \(m.content) ---\n" }
+                else if !m.sender.isEmpty { out += "\(m.sender): \(m.content)\n" }
+                else { out += "\(m.content)\n" }
+            }
+            data = Data(out.utf8)
+        }
+        if let p = path {
+            try data.write(to: URL(fileURLWithPath: p), options: .atomic)
+            if jsonMode {
+                let status = try JSONSerialization.data(withJSONObject: ["ok": true, "path": p, "messages": msgs.count], options: .withoutEscapingSlashes)
+                print(String(decoding: status, as: UTF8.self))
+            } else { print("Exported \(msgs.count) messages to \(p)") }
+        } else { print(String(decoding: data, as: UTF8.self)) }
+    } catch { fputs("Export failed: \(error)\n", stderr); exit(1) }
+}
+
+func printCount(_ chats: [ChatItem]) {
     let ur = chats.filter { $0.unread > 0 }
     let total = ur.reduce(0) { $0 + $1.unread }
     let unmuted = ur.filter { !$0.muted }.reduce(0) { $0 + $1.unread }
@@ -648,21 +1186,25 @@ func cmdCount(_ sg: AXUIElement) {
     else { print("Total chats: \(chats.count)\nUnread chats: \(ur.count)\nTotal unread: \(total)\nUnmuted unread: \(unmuted)") }
 }
 
-func cmdMuted(_ sg: AXUIElement) {
-    let chats = getChatList(sg).filter { $0.muted }
+func printMuted(_ items: [ChatItem]) {
+    let chats = items.filter { $0.muted }
     if jsonMode { print("[" + chats.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else { for (i, c) in chats.enumerated() { printChat(c, index: i+1) }; print("\nTotal: \(chats.count) muted chats") }
 }
 
-func cmdRecent(_ sg: AXUIElement, count: Int) {
-    let chats = getChatList(sg).filter { !$0.muted }
+func printRecent(_ items: [ChatItem], count: Int) {
+    let chats = items.filter { !$0.muted }
     let shown = Array(chats.prefix(count))
     if jsonMode { print("[" + shown.map { $0.toJSON() }.joined(separator: ",") + "]") }
     else { for (i, c) in shown.enumerated() { printChat(c, index: i+1) }; print("\nShowing \(shown.count) of \(chats.count) non-muted chats") }
 }
 
 func cmdInfo(_ sg: AXUIElement, name: String) {
-    guard let chat = getChatList(sg).first(where: { $0.name.localizedCaseInsensitiveContains(name) }) else {
+    printInfo(getChatList(sg),name:name)
+}
+
+func printInfo(_ chats:[ChatItem], name:String) {
+    guard let chat = chats.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) else {
         fputs("Chat not found: \(name)\n", stderr); exit(1)
     }
     if jsonMode { print(chat.toJSON()) }
@@ -670,12 +1212,16 @@ func cmdInfo(_ sg: AXUIElement, name: String) {
 }
 
 func cmdWatch(_ sg: AXUIElement, interval: UInt32) {
+    watchChats(interval:interval) { getChatList(sg) }
+}
+
+func watchChats(interval: UInt32, load: () -> [ChatItem]) {
     var lastState: [String: Int] = [:]
-    for c in getChatList(sg) { lastState[c.name] = c.unread }
+    for c in load() { lastState[c.name] = c.unread }
     if !jsonMode { print("Watching for changes... (Ctrl+C to stop)") }
     while true {
-        usleep(interval * 1_000_000)
-        for c in getChatList(sg) {
+        sleep(max(1,interval))
+        for c in load() {
             let prev = lastState[c.name] ?? 0
             if c.unread > prev {
                 let ts = ISO8601DateFormatter().string(from: Date())
@@ -699,6 +1245,10 @@ func cmdContacts(_ win: AXUIElement, sg: AXUIElement, searchQuery: String?) {
     }
     let (categories, contacts) = getContactList(contactSG)
 
+    printContacts(categories,contacts,searchQuery:searchQuery)
+}
+
+func printContacts(_ categories:[ContactCategory], _ contacts:[Contact], searchQuery:String?) {
     if let q = searchQuery, !q.isEmpty {
         // Filter contacts
         let filtered = contacts.filter { !$0.isGroupHeader && $0.name.localizedCaseInsensitiveContains(q) }
@@ -740,6 +1290,10 @@ func cmdGroups(_ win: AXUIElement) {
     guard let contactSG = getSplitGroup(win) else { return }
     let (categories, contacts) = getContactList(contactSG)
 
+    printContactGroups(categories,contacts)
+}
+
+func printContactGroups(_ categories:[ContactCategory], _ contacts:[Contact]) {
     // Letter groups
     let groups = contacts.filter { $0.isGroupHeader }
 
@@ -1846,6 +2400,575 @@ func cmdShow() {
     print("WeChat visible and focused.")
 }
 
+// WeChat 4.2: resolve the main window by its navigation buttons, regardless
+// of which tab is active. Never treat Contacts or Favorites as chat rows.
+func navigation(_ app: AXUIElement) -> AXUIElement? {
+    for win in axChildren(app) where axRole(win) == "AXWindow" {
+        for group in axChildren(win) where axRole(group) == "AXGroup" {
+            if axChildren(group).contains(where: { axRole($0) == "AXButton" && ["微信","WeChat","Chats"].contains(axName($0) ?? "") }),
+               child(group, "AXSplitGroup") != nil { return group }
+        }
+    }
+    return nil
+}
+
+func cliError(_ message: String) -> Never {
+    fputs("Error: \(message)\n", stderr)
+    exit(1)
+}
+
+func outputJSON(_ object: Any) {
+    guard let data = try? JSONSerialization.data(withJSONObject: object) else { cliError("Invalid JSON output") }
+    print(String(decoding: data, as: UTF8.self))
+}
+
+let modernTabs = ["chats":["微信","WeChat","Chats"],"contacts":["通讯录","Contacts"],
+                  "favorites":["收藏","Favorites"],"discover":["发现","Discover"],
+                  "phone":["手机","Phone"],"settings":["更多","More"]]
+
+func selectTab(_ nav: AXUIElement, _ tab: String) {
+    guard let labels = modernTabs[tab],
+          let button = axChildren(nav).first(where: { axRole($0) == "AXButton" && labels.contains(axName($0) ?? "") }),
+          clickChatRow(child(button,"AXButton") ?? button) || clickChatRow(button) else {
+        cliError("Cannot select tab '\(tab)'. Use wechat tab list.")
+    }
+    usleep(500_000)
+}
+
+// The directory list is virtualized. Search rows have identifiers, while
+// section headers and "show more" links are also exposed as static text.
+func contactMatches(_ rows: [(label: String, item: Bool)], query: String) -> [Contact] {
+    let sections = ["联系人", "Contacts", "最常使用", "Frequently Used", "Most Used"]
+    var section: String?
+    var exact: [Contact] = []
+    var partial: [Contact] = []
+    for row in rows {
+        if !row.item {
+            section = sections.contains(row.label) ? row.label : nil
+            continue
+        }
+        guard let group = section, row.label.localizedCaseInsensitiveContains(query) else { continue }
+        let contact = Contact(name:row.label, group:group, isGroupHeader:false)
+        if row.label.localizedCaseInsensitiveCompare(query) == .orderedSame {
+            exact.append(contact)
+        } else {
+            partial.append(contact)
+        }
+    }
+    // A frequent result can also be listed in Contacts. Preserve distinct
+    // contacts with identical display names within the Contacts section.
+    let all = exact + partial
+    let names = Set(all.filter { ["联系人","Contacts"].contains($0.group) }.map { $0.name })
+    return all.filter { ["联系人","Contacts"].contains($0.group) || !names.contains($0.name) }
+}
+
+func searchDirectory(_ app: AXUIElement, client: NSRunningApplication, query: String) -> [Contact]? {
+    guard client.isActive, beginSearch(app, pid:client.processIdentifier, name:query) else { return nil }
+    defer { dismissPopup(app) }
+    var previous: [String] = []
+    var matches: [Contact]?
+    for _ in 0..<12 {
+        usleep(150_000)
+        guard let field = axValue(app,kAXFocusedUIElementAttribute),
+              axAXValue(field as! AXUIElement) == query else { continue }
+        let lists = axChildren(app).compactMap { child($0,"AXList") }
+        guard lists.count == 1 else { continue }
+        let rows = axChildren(lists[0]).compactMap { row -> (label:String,item:Bool)? in
+            guard let title = axName(row), !title.isEmpty else { return nil }
+            let id = axValue(row,"AXIdentifier") as? String ?? ""
+            return (title,id.hasPrefix("search_item_"))
+        }
+        let labels = rows.map { $0.label }
+        let found = contactMatches(rows, query:query)
+        if !found.isEmpty && labels == previous { return found }
+        if !rows.isEmpty { matches = found }
+        previous = labels
+    }
+    return matches
+}
+
+func modernDirectory(_ app: AXUIElement, client: NSRunningApplication, nav: AXUIElement, command: String, query: String) {
+    let favorites = command == "favorites"
+    selectTab(nav, favorites ? "favorites" : "contacts")
+    if command == "contacts" && !query.isEmpty {
+        let results = searchDirectory(app, client:client, query:query)
+        selectTab(nav, "chats")
+        guard let results = results else { cliError("WeChat contact search unavailable. Retry after opening Contacts.") }
+        printContacts([],results,searchQuery:query)
+        return
+    }
+    guard let pane = sidebarPane(app), let list = child(pane, "AXList") else { cliError("Directory is unavailable") }
+    let labels = axChildren(list).compactMap(axName).filter { !$0.isEmpty }
+    selectTab(nav, "chats")
+    if favorites {
+        if jsonMode { outputJSON(labels.map { ["name": $0] }) }
+        else { for label in labels { print(label) } }
+        return
+    }
+    var categories: [ContactCategory] = []
+    var contacts: [Contact] = []
+    var group = ""
+    for label in labels {
+        if group.isEmpty, let range = label.range(of: #"[0-9]+$"#, options: .regularExpression),
+           let count = Int(label[range]), range.lowerBound != label.startIndex {
+            categories.append(ContactCategory(name:String(label[..<range.lowerBound]), count:count, collapsed:true))
+            continue
+        }
+        let section = label.range(of: #"^[A-Z#]$"#, options:.regularExpression) != nil
+        if section { group = label }
+        contacts.append(Contact(name:label, group:group, isGroupHeader:section))
+    }
+    if command == "groups" { printContactGroups(categories, contacts) }
+    else { printContacts(categories, contacts, searchQuery: query.isEmpty ? nil : query) }
+}
+
+func modernGroup(_ app: AXUIElement, name: String, command: String) {
+    guard let header = chatHeader(app), let label = child(header, "AXStaticText"),
+          let title = axName(label) ?? axAXValue(label) else { cliError("Missing chat header") }
+    let count = Int(title.dropFirst(name.count).filter { $0.isNumber }) ?? 0
+    if command == "isgroup" {
+        if jsonMode { outputJSON(["isGroup": count > 0,"members":count]) }
+        else { print(count > 0 ? "Yes - group chat (\(count) members)" : "No - private chat") }
+        return
+    }
+    guard count > 0 else { cliError("Not a group: \(name)") }
+    let chat = sidebarChats(app)?.first { $0.name == name }
+    if command == "groupinfo" {
+        var info: [String:Any] = ["name":name,"members":count]
+        if let chat = chat { info["muted"] = chat.muted; info["sticky"] = chat.sticky }
+        if jsonMode { outputJSON(info) }
+        else { print("Group: \(name)\nMembers: \(count)"); if let chat = chat { print("Muted: \(chat.muted)\nSticky: \(chat.sticky)") } }
+        return
+    }
+    let opened = child(header,"AXList") == nil
+    if opened {
+        guard let button = axChildren(header).first(where:{ ["聊天信息","Chat Info"].contains(axName($0) ?? "") }),
+              clickChatRow(child(button,"AXButton") ?? button) || clickChatRow(button) else { cliError("Cannot open Chat Info") }
+        usleep(600_000)
+    }
+    guard let list = child(header,"AXList") else { cliError("Group member list unavailable") }
+    let names = axChildren(list).compactMap(axName).filter { !["添加","移出","Add","Remove"].contains($0) }
+    if opened { dismissPopup(app) }
+    if jsonMode { outputJSON(["group":name,"count":count,"members":names.map{["name":$0]}]) }
+    else { print("Group: \(name) (\(count) members)"); for (i,n) in names.enumerated() { print("\(i+1). \(n)") } }
+}
+
+func dismissPopup(_ app: AXUIElement) {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(app, &pid) == .success else { return }
+    for down in [true,false] { CGEvent(keyboardEventSource:nil, virtualKey:53, keyDown:down)?.postToPid(pid) }
+    usleep(200_000)
+}
+
+func activeSheet(_ app: AXUIElement) -> AXUIElement? {
+    axChildren(app).compactMap { child($0,"AXSheet") }.first
+}
+
+func confirmSheet(_ app: AXUIElement, sheet: AXUIElement, client: NSRunningApplication) {
+    guard client.isActive, let button = axChildren(sheet).first(where: {
+        axRole($0) == "AXButton" && ["发送","Send"].contains(axName($0) ?? "")
+    }), axValue(button,kAXEnabledAttribute) as? Bool == true, clickChatRow(button) else {
+        cliError("Cannot confirm the Send button. Check the dialog.")
+    }
+    for _ in 0..<20 { usleep(100_000); if activeSheet(app) == nil { return } }
+    cliError("Submission status unknown. Check WeChat before retrying.")
+}
+
+func forwardPicker(_ app: AXUIElement, client: NSRunningApplication, target: String?, dry: Bool) {
+    for _ in 0..<12 { usleep(100_000); if activeSheet(app) != nil { break } }
+    guard let sheet = activeSheet(app), let field = child(sheet,"AXTextArea"),
+          ["搜索","Search"].contains(axName(field) ?? "") else { cliError("Forward dialog unavailable") }
+    func abortForward(_ reason: String) -> Never {
+        if let cancel = axChildren(sheet).first(where:{ ["取消","Cancel"].contains(axName($0) ?? "") }) {
+            _ = clickChatRow(cancel)
+        }
+        cliError(reason)
+    }
+    if let target = target {
+        guard AXUIElementSetAttributeValue(field,kAXValueAttribute as CFString,target as CFString) == .success else { abortForward("Cannot search recipients") }
+        usleep(700_000)
+        guard let list = child(sheet,"AXList") else { abortForward("No recipient results") }
+        let rows = axChildren(list).filter { axRole($0) == "AXCheckBox" && axName($0) == target }
+        guard rows.count == 1 else { abortForward("Expected one exact recipient. Nothing forwarded.") }
+        guard client.isActive, axName(rows[0]) == target, clickChatRow(rows[0]) else { abortForward("Cannot select recipient") }
+        usleep(400_000)
+        let selected = axChildren(list).filter {
+            axRole($0) == "AXCheckBox" && axValue($0, kAXValueAttribute) as? Bool == true
+        }
+        guard selected.count == 1, axName(selected[0]) == target else {
+            abortForward("Cannot verify selected recipient. Nothing forwarded.")
+        }
+        if !dry {
+            confirmSheet(app, sheet:sheet, client:client)
+            if jsonMode { outputJSON(["ok":true,"forwarded":target]) } else { print("Forward submitted to \(target)") }
+            return
+        }
+    }
+    if dry {
+        guard let cancel = axChildren(sheet).first(where:{ ["取消","Cancel"].contains(axName($0) ?? "") }), clickChatRow(cancel) else { cliError("Close the forward dialog manually. Nothing forwarded.") }
+        for _ in 0..<15 { usleep(100_000); if activeSheet(app) == nil { break } }
+        guard activeSheet(app) == nil else { cliError("Forward dialog still open. Nothing sent.") }
+    }
+    if jsonMode { outputJSON(["picker":!dry,"dryRun":dry,"sent":false]) }
+    else { print(dry ? "Forward check passed. Nothing sent." : "Select a recipient in WeChat. Nothing sent yet.") }
+}
+
+func modernMessageAction(_ app: AXUIElement, client: NSRunningApplication, chat: String, action: String, target: String?, dry: Bool) {
+    let labels = ["forward":["转发...","转发…","转发","Forward...","Forward…"], "copy":["复制","Copy"],
+                  "enlarge":["放大阅读","Enlarge"], "translate":["翻译","Translate"], "favorite":["收藏","Favorite"],
+                  "select":["多选","Select..."], "quote":["引用","Quote"], "search":["搜一搜","Search"], "delete":["删除","Delete"]]
+    guard let options = labels[action] else { cliError("Unknown message action: \(action)") }
+    guard activeSheet(app) == nil, let header = chatHeader(app), let body = child(header,"AXSplitGroup"),
+          let list = child(body,"AXList"), let row = axChildren(list).last, let text = axName(row),
+          !text.isEmpty, axRole(row) == "AXStaticText" else { cliError("Close open dialogs and select a chat with messages") }
+    if action == "quote" {
+        guard activateQuote(app,client:client,name:chat,body:body,list:list,text:text) else { cliError("Cannot verify quote") }
+    } else if !chooseMessageItem(app,client:client,name:chat,list:list,row:row,labels:options) {
+        cliError("No \(action) menu item on the last visible message")
+    }
+    if action == "forward" { forwardPicker(app,client:client,target:target,dry:dry); return }
+    if jsonMode { outputJSON(["action":action,"ok":true]) } else { print("Selected \(action)") }
+}
+
+struct ChatSearchRequest {
+    let name: String
+    let keyword: String
+
+    init?(_ args: [String]) {
+        let separator = args.firstIndex(of: "--")
+        let end = separator ?? 1
+        name = args.prefix(end).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        keyword = args.dropFirst(separator.map { $0 + 1 } ?? 1).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, separator == nil || !keyword.isEmpty else { return nil }
+    }
+
+    func matchesWindow(_ title: String) -> Bool {
+        // WeChat 4.2 appends the member count to group history titles.
+        let base = title.replacingOccurrences(of: #"\s*\([0-9]+\)$"#, with: "", options: .regularExpression)
+        return ["\"\(name)\"的聊天记录", "“\(name)”的聊天记录", "Chat History with \(name)",
+                "Chat History of \"\(name)\""].contains(base)
+    }
+}
+
+func searchChatHistory(_ app: AXUIElement, client: NSRunningApplication, request: ChatSearchRequest) {
+    func historyWindow() -> AXUIElement? {
+        axChildren(app).first { axRole($0) == "AXWindow" && request.matchesWindow(axName($0) ?? "") }
+    }
+    if historyWindow() == nil {
+        openSidebar(app, client: client, name: request.name, announce: false)
+        guard let header = chatHeader(app), let button = axChildren(header).first(where: {
+            axRole($0) == "AXButton" && ["聊天记录","Search Chat History","Chat History"].contains(axName($0) ?? "")
+        }), currentTitle(app) == request.name, clickChatRow(button) else {
+            cliError("Cannot open Chat History for \(request.name)")
+        }
+    }
+    for _ in 0..<20 {
+        if let window = historyWindow(), child(window,"AXTextArea") != nil { break }
+        usleep(100_000)
+    }
+    guard let window = historyWindow() else { cliError("Cannot verify the Chat History window for \(request.name)") }
+    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    if request.keyword.isEmpty {
+        if jsonMode { outputJSON(["ok":true, "chat":request.name, "action":"chatsearch"]) }
+        else { print("Opened Chat History: \(request.name)") }
+        return
+    }
+    // Never type into the conversation composer or submit a Return keystroke.
+    guard let field = child(window,"AXTextArea"), ["搜索","Search"].contains(axName(field) ?? ""),
+          AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, request.keyword as CFString) == .success else {
+        cliError("Cannot fill the Chat History search field")
+    }
+    usleep(650_000)
+    var previous: [String]?
+    for _ in 0..<15 {
+        usleep(150_000)
+        guard let panel = historyWindow(), let search = child(panel,"AXTextArea"),
+              axAXValue(search) == request.keyword else { continue }
+        // Changing the keyword replaces the list itself. Resolve it again on each poll.
+        let rows = child(panel,"AXList").map(axChildren) ?? []
+        let matches = rows.compactMap { axName($0) ?? axAXValue($0) }
+            .filter { $0.localizedCaseInsensitiveContains(request.keyword) }
+        if !matches.isEmpty && matches == previous { break }
+        previous = matches
+    }
+    guard let results = previous else { cliError("Cannot verify the Chat History search keyword") }
+    if jsonMode { outputJSON(["chat":request.name, "keyword":request.keyword, "results":results]) }
+    else if results.isEmpty { print("已在「\(request.name)」中搜索「\(request.keyword)」，请在微信聊天记录窗口查看结果。") }
+    else { for (i, text) in results.enumerated() { print("\(i+1). \(text)") } }
+}
+
+func modernTools(_ app: AXUIElement, name: String, command: String) {
+    guard let header = chatHeader(app), let body = child(header,"AXSplitGroup"), currentTitle(app) == name else { cliError("Chat toolbar unavailable") }
+    if command == "clear" {
+        guard let field = child(body,"AXTextArea"), editorMatches(field, name),
+              AXUIElementSetAttributeValue(field,kAXValueAttribute as CFString,"" as CFString) == .success,
+              axAXValue(field) == "" else { cliError("Cannot clear the message input") }
+    } else {
+        let labels = ["call":["语音通话","Voice Call"],
+                      "sticker":["发送表情","Stickers"],"screenshot":["截图","Screenshot"]]
+        guard let prefixes = labels[command], let button = (axChildren(header)+axChildren(body)).first(where:{ item in
+            axRole(item) == "AXButton" && prefixes.contains(where:{ (axName(item) ?? "").hasPrefix($0) })
+        }), clickChatRow(button) || child(button,"AXButton").map({clickChatRow($0)}) == true else { cliError("No accessible \(command) button in this chat") }
+    }
+    if jsonMode { outputJSON(["ok":true,"action":command]) } else { print("Activated \(command)") }
+}
+func replyRules() -> ([(keyword:String,reply:String)],Int) {
+    // Usage: wechat autoreply <keyword1>:<reply1> [keyword2:reply2] [--duration 60]
+    var dur = 60
+    var ruleArgs = restArgs
+    if let di = ruleArgs.firstIndex(of: "--duration"), di + 1 < ruleArgs.count {
+        dur = Int(ruleArgs[di + 1]) ?? 60
+        ruleArgs.remove(at: di + 1)
+        ruleArgs.remove(at: di)
+    }
+    let rules: [(keyword: String, reply: String)] = ruleArgs.compactMap {
+        let p = $0.components(separatedBy: ":")
+        guard p.count >= 2 else { return nil }
+        return (p[0], p.dropFirst().joined(separator: ":"))
+    }
+    if rules.isEmpty { fputs("Usage: wechat autoreply <keyword>:<reply> [--duration 60]\n", stderr); exit(1) }
+    return (rules,dur)
+}
+
+struct AttachmentRequest {
+    let name: String
+    let path: String
+    let dry: Bool
+
+    init(_ arguments: [String]) {
+        dry = arguments.contains("--dry-run")
+        let args = arguments.filter { $0 != "--dry-run" }
+        let separator = args.firstIndex(of: "--")
+        let end = separator ?? 1
+        let start = separator.map { $0 + 1 } ?? 1
+        guard end > 0, start < args.count, separator != nil || args.count == 2 else {
+            cliError("Usage: wechat \(command) [--dry-run] <chat> [--] <file>")
+        }
+        name = args.prefix(end).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        path = NSString(string: args.dropFirst(start).joined(separator: " ")).expandingTildeInPath
+        guard !name.isEmpty, !path.isEmpty else { cliError("Usage: wechat \(command) <chat> [--] <file>") }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &directory), !directory.boolValue,
+              FileManager.default.isReadableFile(atPath: path) else { cliError("File unreadable: \(path)") }
+    }
+}
+
+func sameImage(_ a: NSImage, _ b: NSImage) -> Bool {
+    guard let first = a.cgImage(forProposedRect:nil, context:nil, hints:nil),
+          let second = b.cgImage(forProposedRect:nil, context:nil, hints:nil),
+          first.width == second.width, first.height == second.height else { return false }
+    func pixels(_ image: CGImage) -> Data? {
+        guard let ctx = CGContext(data:nil, width:image.width, height:image.height, bitsPerComponent:8,
+                                  bytesPerRow:image.width * 4, space:CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(image, in:CGRect(x:0, y:0, width:image.width, height:image.height))
+        guard let data = ctx.data else { return nil }
+        return Data(bytes:data, count:image.width * image.height * 4)
+    }
+    guard let original = pixels(first) else { return false }
+    return pixels(second) == original
+}
+
+func sendAttachment(_ app: AXUIElement, client: NSRunningApplication, request: AttachmentRequest, imageMode: Bool) {
+    let name = request.name
+    let url = URL(fileURLWithPath:request.path)
+    let image = imageMode ? NSImage(contentsOf:url) : nil
+    if imageMode && image == nil { cliError("Invalid image") }
+    openSidebar(app,client:client,name:name,announce:false)
+    usleep(300_000)
+    guard let header = chatHeader(app), let body = child(header,"AXSplitGroup"),
+          let input = child(body,"AXTextArea"), let list = child(body,"AXList"),
+          let button = axChildren(body).first(where:{axRole($0) == "AXButton" && ["发送","Send"].contains(axName($0) ?? "")})
+          else { cliError("Cannot locate the attachment editor") }
+    func recipientOK() -> Bool {
+        client.isActive && currentTitle(app) == name && editorMatches(input,name) &&
+        quotePreview(body) == nil && sidebarChats(app)?.filter { $0.name == name }.count == 1
+    }
+    guard recipientOK(), let draft = axAXValue(input), draft.isEmpty || (imageMode && draft == "\u{fffc}") else {
+        cliError("Check the recipient or existing draft. Nothing sent.")
+    }
+    let board = NSPasteboard.general
+    func shortcut(_ key: CGKeyCode) {
+        guard recipientOK(), let focus = axValue(app,"AXFocusedUIElement"), CFEqual(focus,input) else {
+            cliError("Editor focus changed. Nothing sent.")
+        }
+        for down in [true,false] {
+            let event = CGEvent(keyboardEventSource:nil,virtualKey:key,keyDown:down)
+            event?.flags = .maskCommand
+            event?.postToPid(client.processIdentifier)
+        }
+        usleep(200_000)
+    }
+    guard AXUIElementSetAttributeValue(input,kAXFocusedAttribute as CFString,true as CFTypeRef) == .success else {
+        cliError("Cannot focus the message editor")
+    }
+    usleep(200_000)
+    if !draft.isEmpty {
+        // A prior invocation may have staged the image without clicking Send.
+        // Only reuse one attachment after a fresh copy and exact pixel match.
+        shortcut(0)
+        let old = board.changeCount
+        shortcut(8)
+        guard board.changeCount != old, let image = image, let copied = NSImage(pasteboard:board),
+              sameImage(image,copied), axAXValue(input) == draft else {
+            cliError("Existing draft does not match the image. Nothing sent.")
+        }
+    }
+    if request.dry {
+        if jsonMode { outputJSON(["dryRun":true,"recipient":name,"matchingDraft":!draft.isEmpty]) }
+        else { print("Ready: \(name) (dry run, nothing sent)") }
+        return
+    }
+    let before = axChildren(list).compactMap(axName)
+    if draft.isEmpty {
+        let object:NSPasteboardWriting
+        if let image = image { object = image } else { object = url as NSURL }
+        board.clearContents()
+        guard board.writeObjects([object]), axAXValue(input) == "" else { cliError("Cannot prepare attachment") }
+        let version = board.changeCount
+        shortcut(9)
+        for _ in 0..<20 {
+            usleep(100_000)
+            if activeSheet(app) != nil || axAXValue(input) == "\u{fffc}" { break }
+        }
+        guard board.changeCount == version else { cliError("Clipboard changed. Inspect the draft before sending.") }
+    }
+    guard recipientOK() else { cliError("Recipient changed. Nothing sent.") }
+    if let sheet = activeSheet(app) {
+        guard axChildren(sheet).contains(where:{axName($0) == name}) else { cliError("Cannot verify attachment dialog recipient. Nothing sent.") }
+        confirmSheet(app,sheet:sheet,client:client)
+    } else {
+        guard axAXValue(input) == "\u{fffc}", axValue(button,kAXEnabledAttribute) as? Bool == true,
+              recipientOK(), clickChatRow(button) else { cliError("Attachment not ready. Inspect the draft. Nothing sent.") }
+    }
+    for _ in 0..<40 {
+        usleep(150_000)
+        guard currentTitle(app) == name, let h = chatHeader(app), let b = child(h,"AXSplitGroup"),
+              let editor = child(b,"AXTextArea"), editorMatches(editor,name), axAXValue(editor) == "",
+              let updated = child(b,"AXList") else { continue }
+        let rows = axChildren(updated).compactMap(axName)
+        let preview = sidebarChats(app)?.first(where:{$0.name == name})?.lastMessage ?? ""
+        let markers = imageMode ? ["图片","Image","Photo"] : [url.lastPathComponent]
+        guard rows != before, markers.contains(where: { rows.last?.contains($0) == true || preview.contains($0) }) else { continue }
+        if jsonMode { outputJSON(["ok":true,"sent":name,"file":url.lastPathComponent]) }
+        else { print("Sent \(url.lastPathComponent) to \(name)") }
+        return
+    }
+    cliError("Submission unconfirmed. Check WeChat before retrying to avoid duplicates.")
+}
+
+func modernCommand(_ app: AXUIElement, client: NSRunningApplication, nav: AXUIElement) {
+    let passive = ["list","refresh","recent","count","muted","unread","status","watch","search","info"]
+    if !passive.contains(command) {
+        client.activate(options:[])
+        for _ in 0..<15 {
+            usleep(100_000)
+            if client.isActive { break }
+        }
+        usleep(300_000)
+    }
+    if command == "tab" {
+        if query.isEmpty || query == "list" {
+            let tabs = modernTabs.keys.sorted()
+            if jsonMode { outputJSON(tabs) } else { print(tabs.joined(separator:" ")) }
+            return
+        }
+        selectTab(nav,query.lowercased())
+        print("Selected \(query)")
+        return
+    }
+    if ["contacts","groups","favorites"].contains(command) {
+        modernDirectory(app,client:client,nav:nav,command:command,query:query)
+        return
+    }
+    if activeSheet(app) != nil && !passive.contains(command) { cliError("Close the current WeChat dialog first") }
+    if sidebarPane(app) == nil || (chatHeader(app) == nil && sidebarChats(app)?.isEmpty == true) {
+        client.activate(options:[.activateIgnoringOtherApps])
+        usleep(250_000)
+        selectTab(nav,"chats")
+    }
+    guard let chats = sidebarChats(app) else { cliError("Open the Chats tab and retry \(command)") }
+    if isSendCommand {
+        sendSidebar(app,client:client,name:sendArgs[0],message:messageText,dryRun:drySend,reply:command == "reply" || command == "quote",quote:command == "quote",member:mentionMember)
+        return
+    }
+    switch command {
+    case "list": printChats(chats)
+    case "refresh": refreshCache(chats)
+    case "unread": printUnread(chats)
+    case "muted": printMuted(chats)
+    case "count": printCount(chats)
+    case "recent": printRecent(chats,count:recentCount)
+    case "search": printSearch(chats,query:query)
+    case "info": printInfo(chats,name:query)
+    case "status":
+        let title = currentTitle(app) ?? "none"
+        let unread = chats.reduce(0){$0+$1.unread}
+        if jsonMode { outputJSON(["currentChat":title,"totalChats":chats.count,"totalUnread":unread]) }
+        else { print("WeChat Status:\n  Current chat: \(title)\n  Total chats: \(chats.count)\n  Unread: \(unread)") }
+    case "watch":
+        watchChats(interval: max(1, UInt32(query) ?? 5)) { sidebarChats(app) ?? [] }
+    case "monitor":
+        if !query.isEmpty { openSidebar(app,client:client,name:query,announce:false) }
+        guard let title = currentTitle(app) else { cliError("Select a chat to monitor") }
+        monitorMessages {
+            guard currentTitle(app) == title else { cliError("Chat changed. Monitoring stopped.") }
+            return readSidebar(app,client:client,name:"",last:0)
+        }
+    case "read": printMessages(readSidebar(app,client:client,name:readName,last:last))
+    case "export","history":
+        let name = restArgs[0]
+        let messages = readSidebar(app,client:client,name:name,last:command == "history" ? historyCount : 0)
+        if command == "export" { exportMessages(messages,name:name,path:restArgs.dropFirst().first) }
+        else { printHistory(messages,name:name) }
+    case "open": openSidebar(app,client:client,name:query)
+    case "pin","unpin","mute","unmute": setSidebarChat(app,client:client,name:query,action:command)
+    case "forward","msgaction":
+        let name = command == "forward" ? forwardSource : restArgs.dropFirst().joined(separator:" ")
+        openSidebar(app,client:client,name:name,announce:false)
+        usleep(300_000)
+        modernMessageAction(app,client:client,chat:name,action:command == "forward" ? "forward" : restArgs[0].lowercased(),target:forwardTarget,dry:forwardDry)
+    case "isgroup","groupinfo","members":
+        openSidebar(app,client:client,name:query,announce:false)
+        modernGroup(app,name:query,command:command)
+    case "chatsearch":
+        guard let request = chatSearch else { cliError("Usage: wechat chatsearch <chat> [keyword]") }
+        searchChatHistory(app, client:client, request:request)
+    case "sticker","screenshot","call","clear":
+        openSidebar(app,client:client,name:query,announce:false)
+        modernTools(app,name:query,command:command)
+    case "gsearch":
+        guard beginSearch(app,pid:client.processIdentifier,name:query) else { cliError("Search unavailable") }
+        var section = "suggestion"
+        var results: [[String:String]] = []
+        for list in axChildren(app).compactMap({child($0,"AXList")}) {
+            for label in axChildren(list).compactMap(axName) {
+                if ["联系人","群聊","聊天记录","最常使用","Contacts","Group Chat","Chat History"].contains(label) { section = label; continue }
+                if ["更多","More","搜索网络"].contains(label) { break }
+                results.append(["section":section,"name":label])
+            }
+        }
+        dismissPopup(app)
+        if jsonMode { outputJSON(results) } else { for item in results { print("[\(item["section"] ?? "")] \(item["name"] ?? "")") } }
+    case "autoreply":
+        let (rules,duration) = replyRules()
+        let start = Date()
+        var seen = Set<String>()
+        while Date().timeIntervalSince(start) < Double(duration) {
+            for chat in sidebarChats(app) ?? [] where chat.unread > 0 {
+                guard let rule = rules.first(where:{ chat.lastMessage.localizedCaseInsensitiveContains($0.keyword) }),
+                      seen.insert(chat.name+"\n"+chat.lastMessage).inserted else { continue }
+                sendSidebar(app,client:client,name:chat.name,message:rule.reply,dryRun:false,reply:true,quote:false)
+            }
+            sleep(2)
+        }
+    case "sendfile","sendimg":
+        guard let request = attachment else { cliError("Missing attachment") }
+        sendAttachment(app,client:client,request:request,imageMode:command == "sendimg")
+    default: cliError("Unknown command: \(command). Use wechat help.")
+    }
+}
+
 var args = Array(CommandLine.arguments.dropFirst())
 if let ji = args.firstIndex(of: "--json") { jsonMode = true; args.remove(at: ji) }
 
@@ -1853,22 +2976,92 @@ let command = args.count > 0 ? args[0] : "help"
 let restArgs = args.count > 1 ? Array(args[1...]) : []
 let query = restArgs.joined(separator: " ")
 
-guard let app = findWeChat() else { fputs("Error: WeChat is not running\n", stderr); exit(1) }
-guard let win = getWindow(app) else { fputs("Error: No WeChat window\n", stderr); exit(1) }
-guard let sg = getSplitGroup(win) else { fputs("Error: Cannot find main view\n", stderr); exit(1) }
+
+let chatSearch = command == "chatsearch" ? ChatSearchRequest(restArgs) : nil
+if command == "chatsearch" && chatSearch == nil { cliError("Usage: wechat chatsearch <chat> [keyword]") }
+let recentCount = restArgs.first.flatMap { Int($0) } ?? 10
+if command == "recent" && recentCount < 0 {
+    fputs("Usage: wechat recent [non-negative count]\n", stderr)
+    exit(1)
+}
+var readName = query
+var last = 0
+if command == "read", let i = restArgs.firstIndex(of: "-n") {
+    guard i + 1 < restArgs.count, let count = Int(restArgs[i + 1]), count >= 0 else {
+        fputs("Usage: wechat read [name] [-n count]\n", stderr)
+        exit(1)
+    }
+    last = count
+    var parts = restArgs
+    parts.removeSubrange(i...i + 1)
+    readName = parts.joined(separator: " ")
+}
+let isSendCommand = ["send", "reply", "quote", "at"].contains(command)
+let drySend = isSendCommand && restArgs.first == "--dry-run"
+var sendArgs = Array(restArgs.dropFirst(drySend ? 1 : 0))
+var mentionMember: String?
+if command == "at" {
+    if let sep = sendArgs.firstIndex(of: "--") {
+        sendArgs = [sendArgs.prefix(sep).joined(separator: " ")] + Array(sendArgs.dropFirst(sep + 1))
+    }
+    guard sendArgs.count >= 2 else { fputs("Usage: wechat at <chat> @member [message]\n", stderr); exit(1) }
+    let token = sendArgs.remove(at: 1)
+    let member = token.hasPrefix("@") ? String(token.dropFirst()) : token
+    guard !member.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { fputs("Error: Missing member\n", stderr); exit(1) }
+    mentionMember = member
+}
+if command == "quote", sendArgs.dropFirst().first == "--" { sendArgs.remove(at: 1) }
+let messageText = sendArgs.dropFirst().joined(separator: " ")
+if isSendCommand && ((sendArgs.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+    ((command != "quote" && command != "at" || sendArgs.count > 1) && messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) {
+    fputs("Usage: wechat \(command) [--dry-run] <name> <message>\n", stderr)
+    exit(1)
+}
+let historyCount = restArgs.dropFirst().first.flatMap { Int($0) } ?? 20
+if command == "history" && (restArgs.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    fputs("Usage: wechat history <name> [count]\n", stderr)
+    exit(1)
+}
+if command == "export" && ((restArgs.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || restArgs.count > 2) {
+    fputs("Usage: wechat export <name> [file]\n", stderr)
+    exit(1)
+}
+let attachment = ["sendfile","sendimg"].contains(command) ? AttachmentRequest(restArgs) : nil
+if ["help","--help","-h"].contains(command) { printHelp(); exit(0) }
+if ["search","info","gsearch","open","members","groupinfo","isgroup","sticker","screenshot","call","chatsearch","clear","pin","unpin","mute","unmute"].contains(command) && query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+    cliError("Usage: wechat \(command) <name>")
+}
+if command == "msgaction" && restArgs.count < 2 { cliError("Usage: wechat msgaction <action> <chat>") }
+let forwardDry = command == "forward" && restArgs.contains("--dry-run")
+let forwardArgs = restArgs.filter { $0 != "--dry-run" }
+let separator = forwardArgs.firstIndex(of:"--")
+let forwardSource = forwardArgs.prefix(separator ?? forwardArgs.count).joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines)
+let forwardTarget = separator.map { forwardArgs.dropFirst($0+1).joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines) }
+if command == "forward" && (forwardSource.isEmpty || forwardTarget == "" || forwardArgs.filter({$0 == "--"}).count > 1) {
+    cliError("Usage: wechat forward [--dry-run] <chat> [-- <target>]")
+}
+guard let app = findWeChat() else { cliError("WeChat is not running") }
+if command == "hide" { cmdHide(); exit(0) }
+if command == "show" { cmdShow(); exit(0) }
+guard AXIsProcessTrusted() else { cliError("Enable Accessibility for your terminal in System Settings > Privacy & Security.") }
+guard let client = NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.xinWeChat").first else { cliError("WeChat is not running") }
+if navigation(app) == nil && getWindow(app).flatMap(getSplitGroup) == nil {
+    client.activate(options:[.activateIgnoringOtherApps])
+    for _ in 0..<10 { usleep(100_000); if navigation(app) != nil { break } }
+}
+if let nav = navigation(app) {
+    modernCommand(app,client:client,nav:nav)
+    exit(0)
+}
+if drySend || forwardDry || attachment?.dry == true { cliError("Dry run requires the WeChat 4.2 chat view. Nothing sent.") }
+guard let win = axChildren(app).first(where:{ axRole($0) == "AXWindow" && getSplitGroup($0) != nil }),
+      let sg = getSplitGroup(win) else { cliError("No accessible WeChat chat window. Sign in and open the main window.") }
 
 switch command {
-case "hide":
-    cmdHide()
-    exit(0)
-case "show":
-    cmdShow()
-    exit(0)
-
 // Chat commands
-case "refresh": let rc = getChatList(sg); print("Cache refreshed (\(rc.count) chats)"); exit(0)
-case "list":      if !cachedList(jsonMode) { cmdList(sg) }
-case "unread":    if !cachedUnread(jsonMode) { cmdUnread(sg) }
+case "refresh": refreshCache(getChatList(sg, cache: false))
+case "list":      if !cachedList(jsonMode) { printChats(getChatList(sg)) }
+case "unread":    if !cachedUnread(jsonMode) { printUnread(getChatList(sg)) }
 case "search":
     if query.isEmpty { fputs("Usage: wechat search <name>\n", stderr); exit(1) }
     cmdSearch(sg, query: query)
@@ -1876,28 +3069,21 @@ case "open":
     if query.isEmpty { fputs("Usage: wechat open <name>\n", stderr); exit(1) }
     cmdOpen(sg, query: query)
 case "read":
-    var last = 0; var readName = query
-    if let ni = restArgs.firstIndex(of: "-n"), ni + 1 < restArgs.count {
-        last = Int(restArgs[ni + 1]) ?? 0
-        var f = restArgs; f.remove(at: ni + 1); f.remove(at: ni); readName = f.joined(separator: " ")
-    }
     cmdRead(sg, query: readName, last: last)
 case "send":
     if restArgs.count < 2 { fputs("Usage: wechat send <name> <msg>\n", stderr); exit(1) }
     cmdSend(sg, name: restArgs[0], message: restArgs[1...].joined(separator: " "))
 case "history":
-    if restArgs.isEmpty { fputs("Usage: wechat history <name> [count]\n", stderr); exit(1) }
-    cmdHistory(sg, name: restArgs[0], count: restArgs.count > 1 ? (Int(restArgs[1]) ?? 20) : 20)
+    cmdHistory(sg, name: restArgs[0], count: historyCount)
 case "monitor":   cmdMonitor(sg, name: query)
 case "reply":
     if restArgs.count < 2 { fputs("Usage: wechat reply <name> <msg>\n", stderr); exit(1) }
     cmdReply(sg, name: restArgs[0], message: restArgs[1...].joined(separator: " "))
 case "export":
-    if restArgs.isEmpty { fputs("Usage: wechat export <name> [file]\n", stderr); exit(1) }
-    cmdExport(sg, name: restArgs[0], path: restArgs.count > 1 ? restArgs[1] : nil)
-case "count":     if !cachedCount(jsonMode) { cmdCount(sg) }
-case "muted":     if !cachedMuted(jsonMode) { cmdMuted(sg) }
-case "recent":    cmdRecent(sg, count: restArgs.isEmpty ? 10 : (Int(restArgs[0]) ?? 10))
+    cmdExport(sg, name: restArgs[0], path: restArgs.dropFirst().first)
+case "count":     if !cachedCount(jsonMode) { printCount(getChatList(sg)) }
+case "muted":     if !cachedMuted(jsonMode) { printMuted(getChatList(sg)) }
+case "recent":    printRecent(getChatList(sg), count: recentCount)
 case "info":
     if query.isEmpty { fputs("Usage: wechat info <name>\n", stderr); exit(1) }
     cmdInfo(sg, name: query)
@@ -1936,11 +3122,8 @@ case "isgroup":
     else { print(ig ? "Yes - group chat (\(mc) members)" : "No - private chat") }
 
 case "quote":
-    if query.isEmpty { fputs("Usage: wechat quote <chat> [reply text]\n", stderr); exit(1) }
-    // Parse: first arg is chat name, rest is reply
-    let parts = query.components(separatedBy: " -- ")
-    let chatN = parts[0].trimmingCharacters(in: .whitespaces)
-    let replyText = parts.count > 1 ? parts[1] : nil
+    let chatN = sendArgs[0]
+    let replyText = messageText.isEmpty ? nil : messageText
     cmdOpen(sg, query: chatN); usleep(500_000)
     let sg2q = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
     cmdQuote(win, sg: sg, sg2: sg2q, chatName: chatN, reply: replyText)
@@ -1956,20 +3139,8 @@ case "msgaction":
 case "tab":
     cmdTab(win, tabName: query.isEmpty ? "list" : query)
 case "at":
-    // Usage: wechat at <chat> -- <member> [message]
-    let parts = restArgs
-    if parts.count < 3 || !parts.contains("--") {
-        fputs("Usage: wechat at <chat> -- <member> [message]\n", stderr)
-        exit(1)
-    }
-    let dashIdx = parts.firstIndex(of: "--")!
-    let chatN = parts[..<dashIdx].joined(separator: " ")
-    let afterDash = Array(parts[(dashIdx+1)...])
-    let memberN = afterDash.first ?? ""
-    let msgText = afterDash.count > 1 ? afterDash.dropFirst().joined(separator: " ") : ""
-    cmdOpen(sg, query: chatN); usleep(500_000)
-    let sg2at = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
-    cmdAt(win, sg: sg, sg2: sg2at, member: memberN, message: msgText)
+    guard let member = mentionMember, openChat(sg, name: sendArgs[0]), let panel = getRightPanel(sg) else { exit(1) }
+    cmdAt(win, sg: sg, sg2: panel, member: member, message: messageText)
 case "pin", "unpin", "mute", "unmute":
     if query.isEmpty { fputs("Usage: wechat \(command) <chat>\n", stderr); exit(1) }
     cmdOpen(sg, query: query); usleep(500_000)
@@ -1977,20 +3148,10 @@ case "pin", "unpin", "mute", "unmute":
     let settingName = (command == "pin" || command == "unpin") ? "Sticky" : "Mute"
     cmdToggleSetting(win, sg: sg, sg2: sg2t, setting: settingName)
 
-case "sendfile":
-    if query.isEmpty { fputs("Usage: wechat sendfile <chat> -- <filepath>\n", stderr); exit(1) }
-    let parts = query.components(separatedBy: " -- ")
-    guard parts.count >= 2 else { fputs("Usage: wechat sendfile <chat> -- <filepath>\n", stderr); exit(1) }
-    cmdOpen(sg, query: parts[0]); usleep(500_000)
-    let sg2f = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
-    cmdSendFile(win, sg: sg, sg2: sg2f, filePath: parts[1].trimmingCharacters(in: .whitespaces))
-case "sendimg":
-    if query.isEmpty { fputs("Usage: wechat sendimg <chat> -- <imgpath>\n", stderr); exit(1) }
-    let parts = query.components(separatedBy: " -- ")
-    guard parts.count >= 2 else { fputs("Usage: wechat sendimg <chat> -- <imgpath>\n", stderr); exit(1) }
-    cmdOpen(sg, query: parts[0]); usleep(500_000)
-    let sg2i = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
-    cmdSendImg(win, sg: sg, sg2: sg2i, imgPath: parts[1].trimmingCharacters(in: .whitespaces))
+case "sendfile","sendimg":
+    guard let request = attachment, openChat(sg,name:request.name), let panel = getRightPanel(sg) else { cliError("Cannot open attachment recipient") }
+    if command == "sendimg" { cmdSendImg(win,sg:sg,sg2:panel,imgPath:request.path) }
+    else { cmdSendFile(win,sg:sg,sg2:panel,filePath:request.path) }
 case "sticker":
     if query.isEmpty { fputs("Usage: wechat sticker <chat>\n", stderr); exit(1) }
     cmdOpen(sg, query: query); usleep(500_000)
@@ -2007,33 +3168,16 @@ case "call":
     let sg2c = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
     cmdVoiceCall(sg2c)
 case "chatsearch":
-    if query.isEmpty { fputs("Usage: wechat chatsearch <chat>\n", stderr); exit(1) }
-    cmdOpen(sg, query: query); usleep(500_000)
-    let sg2ch = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
-    cmdSearchHistory(sg2ch)
+    guard let request = chatSearch, openChat(sg,name:request.name), let panel = getRightPanel(sg) else { cliError("Cannot open chat history") }
+    cmdSearchHistory(panel)
+    if !request.keyword.isEmpty { cliError("Automatic keyword entry requires WeChat 4.2. Enter the keyword in Chat History.") }
 
 case "forward":
-    if query.isEmpty { fputs("Usage: wechat forward <chat> -- <target>\n", stderr); exit(1) }
-    let parts = query.components(separatedBy: " -- ")
-    guard parts.count >= 2 else { fputs("Usage: wechat forward <chat> -- <target>\n", stderr); exit(1) }
-    cmdOpen(sg, query: parts[0]); usleep(500_000)
-    let sg2fw = axChildren(sg).first(where: { axRole($0) == "AXSplitGroup" })!
-    cmdForward(win, sg: sg, sg2: sg2fw, targetChat: parts[1].trimmingCharacters(in: .whitespaces))
+    guard openChat(sg,name:forwardSource), let panel = getRightPanel(sg) else { cliError("Source chat unavailable") }
+    if let target = forwardTarget { cmdForward(win,sg:sg,sg2:panel,targetChat:target) }
+    else if !performMenuAction(win:win,sg:sg,sg2:panel,msgIndex:-1,action:"Forward...") { exit(1) }
 case "autoreply":
-    // Usage: wechat autoreply <keyword1>:<reply1> [keyword2:reply2] [--duration 60]
-    var dur = 60
-    var ruleArgs = restArgs
-    if let di = ruleArgs.firstIndex(of: "--duration"), di + 1 < ruleArgs.count {
-        dur = Int(ruleArgs[di + 1]) ?? 60
-        ruleArgs.remove(at: di + 1)
-        ruleArgs.remove(at: di)
-    }
-    let rules: [(keyword: String, reply: String)] = ruleArgs.compactMap {
-        let p = $0.components(separatedBy: ":")
-        guard p.count >= 2 else { return nil }
-        return (p[0], p.dropFirst().joined(separator: ":"))
-    }
-    if rules.isEmpty { fputs("Usage: wechat autoreply <keyword>:<reply> [--duration 60]\n", stderr); exit(1) }
+    let (rules,dur) = replyRules()
     cmdAutoReply(win, sg: sg, rules: rules, duration: dur)
 case "clear":
     if query.isEmpty { fputs("Usage: wechat clear <chat>\n", stderr); exit(1) }
@@ -2043,7 +3187,10 @@ case "clear":
 case "status":
     cmdStatus(win, sg: sg)
 
-default:
+default: printHelp()
+}
+
+func printHelp() {
     let h = """
     WeChat CLI v4.0 — Full-Stack WeChat Automation
     ===============================================
@@ -2079,7 +3226,7 @@ default:
         $ wechat read "老唐" -n 50        # last 50 messages
         $ wechat read --json | jq '.[-1].text'  # last message text
 
-    send <name> <message>
+    send [--dry-run] <name> <message>
         Send a text message.
         $ wechat send "老唐" "你好！"
         $ echo "批量消息" | xargs -I{} wechat send "群" "{}"
@@ -2088,11 +3235,12 @@ default:
         Read last N messages (default: 20). Alias for read -n.
         $ wechat history "工作群" 100
 
-    reply <name> <message>
+    reply [--dry-run] <name> <message>
         Open chat + send in one step. Same as open + send.
         $ wechat reply "老唐" "收到，马上处理"
 
-    export <name> [file]
+    export <name> [file] [--json]
+        --json writes JSON content regardless of the file extension.
         Export chat history to file or stdout.
         $ wechat export "工作群" ~/Desktop/chat.txt
         $ wechat export "老唐" > backup.txt
@@ -2100,7 +3248,7 @@ default:
     count
         Show unread message statistics across all chats.
         $ wechat count
-        $ wechat count --json | jq '.total_unread'
+        $ wechat count --json | jq '.totalUnread'
 
     muted
         List all muted chats.
@@ -2145,6 +3293,7 @@ default:
         $ wechat groupinfo "中文学习群"
         $ wechat groupinfo "群" --json | jq '.notice'
 
+    at <chat> @member [message]
     at <chat> -- <member> [message]
         @mention a member in group chat. Use -- to separate chat and member.
         $ wechat at "工作群" -- "张三" "开会了"
@@ -2152,7 +3301,7 @@ default:
 
     ─── MESSAGE ACTIONS ────────────────────────────────────────────
 
-    quote <chat> [-- reply]
+    quote [--dry-run] <chat> [reply]
         Quote the last message in a chat, optionally with a reply.
         $ wechat quote "工作群"
         $ wechat quote "工作群" -- "同意"
@@ -2164,19 +3313,22 @@ default:
         $ wechat msgaction Translate "老唐"    # translate message
         $ wechat msgaction Favorite "工作群"   # add to favorites
 
-    forward <chat> -- <target>
+    forward [--dry-run] <chat> [-- <target>]
+        Omit the target to open the recipient picker without sending.
         Forward last message from one chat to another.
+        $ wechat forward "老唐"
+        $ wechat forward --dry-run "老唐" -- "工作群"
         $ wechat forward "老唐" -- "工作群"
         $ wechat forward "新闻" -- "老唐"     # share news
 
     ─── MEDIA & FILES ──────────────────────────────────────────────
 
-    sendfile <chat> -- <path>
+    sendfile [--dry-run] <chat> [--] <path>
         Send a file via clipboard paste. Supports any file type.
         $ wechat sendfile "老唐" -- ~/Documents/report.pdf
         $ wechat sendfile "工作群" -- /tmp/data.xlsx
 
-    sendimg <chat> -- <path>
+    sendimg [--dry-run] <chat> [--] <path>
         Send an image (rendered as image, not file attachment).
         $ wechat sendimg "老唐" -- ~/Pictures/photo.jpg
         $ wechat sendimg "群" -- /private/tmp/chart.png
@@ -2204,8 +3356,9 @@ default:
         $ wechat tab list                 # show all available tabs
         $ wechat tab chats                # go back to chat list
 
-    chatsearch <chat>
-        Open the search-within-chat panel.
+    chatsearch <chat> [keyword]
+        Open Chat History and optionally filter by keyword.
+        $ wechat chatsearch "工作群" "接龙"
         $ wechat chatsearch "工作群"
 
     ─── CHAT SETTINGS ──────────────────────────────────────────────
